@@ -89,8 +89,7 @@ build_app() {
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_version" "$destination/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $PUBLIC_KEY" "$destination/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :SUFeedURL https://updates.invalid/ci-only.xml" "$destination/Contents/Info.plist"
-  codesign --force --deep --sign - --timestamp=none "$destination"
-  codesign --verify --deep --strict "$destination"
+  bash Scripts/build/sign-adhoc-app.sh "$destination"
 }
 
 APP_V1="$TEST_ROOT/LokalBot-0.0.1.app"

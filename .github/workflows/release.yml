@@ -226,8 +226,7 @@ jobs:
         run: |
           mkdir -p build/export
           ditto build/LokalBot.xcarchive/Products/Applications/LokalBot.app build/export/LokalBot.app
-          /usr/bin/codesign --force --deep --sign - --options runtime \
-            --entitlements LokalBot/LokalBot.entitlements build/export/LokalBot.app
+          bash Scripts/build/sign-adhoc-app.sh build/export/LokalBot.app
           python3 Scripts/ci/release-candidate.py verify-app
           codesign --verify --deep --strict --verbose=2 build/export/LokalBot.app
           team_identifier="$(codesign --display --verbose=2 build/export/LokalBot.app 2>&1 | sed -n 's/^TeamIdentifier=//p')"
