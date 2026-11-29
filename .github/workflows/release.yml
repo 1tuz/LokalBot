@@ -1,11 +1,9 @@
 # Tag-triggered release pipeline for LokalBot.
 #
-# Automates the manual flow in RELEASING.md: build an ad-hoc archive with
-# Hardened Runtime forced ON (the project.yml default is OFF for fast local
-# builds), briefly import Developer ID only to export/sign the finished bytes,
-# build the styled DMG, notarize + staple both the app and the DMG, Sparkle-
-# sign the DMG, render appcast.xml, and upload DMG + appcast to the GitHub
-# Release for the tag. In parallel, linux-windows-release.yml builds the Linux
+# Automates the fork's ad-hoc release flow: build a hardened runtime app signed
+# ad hoc, build the styled DMG, Sparkle-sign the DMG, render appcast.xml, and
+# upload DMG + appcast to the GitHub Release for the tag. In parallel,
+# linux-windows-release.yml builds the Linux
 # and Windows archives; once the macOS release exists, their update feeds are
 # signed with the same Sparkle key and attached to it. companion-android.yml
 # builds and tests the Android app the same way; once the macOS release exists,
@@ -13,12 +11,6 @@
 # (google-play.yml) and the App Store (app-store.yml) when those are switched on.
 #
 # Required repo secrets (see RELEASING.md "CI release"):
-#   MACOS_CERTIFICATE      base64 of the Developer ID Application .p12
-#   MACOS_CERTIFICATE_PWD  the .p12 passphrase
-#   KEYCHAIN_PWD           throwaway password for the temp keychain
-#   NOTARY_APPLE_ID        Apple ID used for notarytool
-#   NOTARY_APPLE_TEAM_ID   team ID (3N8B4562P4)
-#   NOTARY_APPLE_PWD       app-specific password for notarytool
 #   SPARKLE_PRIVATE_KEY    base64 Ed25519 private key; written to a temp file
 #                          and passed to generate_appcast.py --ed-key-file
 #                          (and to LinuxWindows/scripts/release-feeds.sh).
@@ -72,8 +64,7 @@ on:
   push:
     tags: ["v*"]
 
-# One release build at a time; never cancel a run that may already be
-# notarizing or uploading.
+# One release build at a time; never cancel a run that may already be uploading.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -93,7 +84,7 @@ jobs:
     name: Prepare or publish exact candidate
     runs-on: macos-26
     # A cache miss includes a full llama.cpp source build before archive,
-    # export, two notarization submissions, stapling, and publication.
+    # DMG creation, Sparkle signing, and publication.
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -144,27 +135,12 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           python3 Scripts/release/release-preflight.py --version "${version%%-*}"
 
-      - name: Validate release secrets
+      - name: Validate Sparkle signing secret
         env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
-          KEYCHAIN_PWD: ${{ secrets.KEYCHAIN_PWD }}
-          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          NOTARY_APPLE_TEAM_ID: ${{ secrets.NOTARY_APPLE_TEAM_ID }}
-          NOTARY_APPLE_PWD: ${{ secrets.NOTARY_APPLE_PWD }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
-          missing=()
-          for name in \
-            MACOS_CERTIFICATE MACOS_CERTIFICATE_PWD KEYCHAIN_PWD \
-            NOTARY_APPLE_ID NOTARY_APPLE_TEAM_ID NOTARY_APPLE_PWD \
-            SPARKLE_PRIVATE_KEY; do
-            if [[ -z "${!name:-}" ]]; then
-              missing+=("$name")
-            fi
-          done
-          if (( ${#missing[@]} )); then
-            printf '::error::Missing required release secret: %s\n' "${missing[@]}"
+          if [[ -z "${SPARKLE_PRIVATE_KEY:-}" ]]; then
+            printf '::error::Missing required release secret: SPARKLE_PRIVATE_KEY\n'
             exit 1
           fi
 
@@ -220,7 +196,7 @@ jobs:
           path: .build/SourcePackages
           key: packages-${{ runner.os }}-${{ runner.arch }}-xcode26.4.1-${{ hashFiles('**/Package.resolved') }}
 
-      - name: Resolve Swift packages before unlocking signing authority
+      - name: Resolve Swift packages before archiving
         if: steps.prepared.outputs.reused != 'true'
         run: |
           xcodebuild -resolvePackageDependencies \
@@ -228,17 +204,11 @@ jobs:
             -scheme LokalBot \
             -clonedSourcePackagesDirPath .build/SourcePackages
 
-      # Hardened Runtime must be ON for notarization; the project default is
-      # OFF (project.yml) so local dev builds stay fast. LokalBot's bundled
-      # llama.cpp/sherpa runtimes and speech stack are Apple Silicon only, so
-      # keep the archive arm64-only instead of asking SwiftPM to compile an
-      # unsupported x86_64 slice. This archive is ad-hoc signed: package
-      # compilation, project build phases, and downloaded native validation
-      # all finish before the Developer ID certificate is imported.
-      - name: Archive release payload without Developer ID authority
+      # Hardened Runtime is enabled for the production app. The fork ships
+      # ad-hoc signatures, with no Developer ID and no notarization. Its
+      # bundled native runtimes are Apple Silicon only.
+      - name: Archive hardened runtime app ad hoc
         if: steps.prepared.outputs.reused != 'true'
-        env:
-          APPLE_TEAM_ID: ${{ secrets.NOTARY_APPLE_TEAM_ID }}
         run: |
           xcodebuild archive \
             -project LokalBot.xcodeproj \
@@ -248,98 +218,23 @@ jobs:
             -archivePath build/LokalBot.xcarchive \
             ENABLE_HARDENED_RUNTIME=YES \
             ARCHS=arm64 \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="-"
 
-      # exportArchive does not compile code or run project build phases. Keep
-      # the temporary identity unlocked only while Xcode re-signs the finished
-      # archive and codesign seals the already validated vendored Mach-O files.
-      - name: Export and seal app with short-lived Developer ID authority
+      - name: Stage and verify ad hoc app signature
         if: steps.prepared.outputs.reused != 'true'
-        env:
-          APPLE_TEAM_ID: ${{ secrets.NOTARY_APPLE_TEAM_ID }}
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
-          KEYCHAIN_PWD: ${{ secrets.KEYCHAIN_PWD }}
         run: |
-          umask 077
-          keychain="$RUNNER_TEMP/release-app-signing.keychain-db"
-          certificate="$RUNNER_TEMP/release-app-signing.p12"
-          cleanup_signing_authority() {
-            security lock-keychain "$keychain" >/dev/null 2>&1 || true
-            security delete-keychain "$keychain" >/dev/null 2>&1 || true
-            rm -f "$certificate"
-            security list-keychains -d user -s login.keychain-db >/dev/null 2>&1 || true
-          }
-          trap cleanup_signing_authority EXIT
-          cleanup_signing_authority
-          security create-keychain -p "$KEYCHAIN_PWD" "$keychain"
-          security set-keychain-settings -lut 300 "$keychain"
-          security unlock-keychain -p "$KEYCHAIN_PWD" "$keychain"
-          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$certificate"
-          security import "$certificate" -k "$keychain" \
-            -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
-          rm -f "$certificate"
-          security set-key-partition-list -S apple-tool:,apple: -s \
-            -k "$KEYCHAIN_PWD" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" login.keychain-db
-          identity_hash="$(security find-identity -v -p codesigning "$keychain" | \
-            awk -v team="($APPLE_TEAM_ID)" '$0 ~ /Developer ID Application/ && index($0, team) {print $2}')"
-          if [[ ! "$identity_hash" =~ ^[0-9A-F]{40}$ ]]; then
-            echo '::error::The imported .p12 must contain exactly one usable Developer ID Application identity for this team.' >&2
+          mkdir -p build/export
+          ditto build/LokalBot.xcarchive/Products/Applications/LokalBot.app build/export/LokalBot.app
+          /usr/bin/codesign --force --deep --sign - --options runtime \
+            --entitlements LokalBot/LokalBot.entitlements build/export/LokalBot.app
+          python3 Scripts/ci/release-candidate.py verify-app
+          codesign --verify --deep --strict --verbose=2 build/export/LokalBot.app
+          team_identifier="$(codesign --display --verbose=2 build/export/LokalBot.app 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+          if [[ "$team_identifier" != "not set" ]]; then
+            echo "::error::Expected an ad hoc signature with no TeamIdentifier, got '$team_identifier'." >&2
             exit 1
           fi
-
-          cat > build/exportOptions.plist <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key><string>developer-id</string>
-            <key>teamID</key><string>$APPLE_TEAM_ID</string>
-            <key>signingStyle</key><string>manual</string>
-            <key>signingCertificate</key><string>$identity_hash</string>
-          </dict>
-          </plist>
-          PLIST
-          xcodebuild -exportArchive \
-            -archivePath build/LokalBot.xcarchive \
-            -exportPath build/export \
-            -exportOptionsPlist build/exportOptions.plist
-
-          for root in \
-            build/export/LokalBot.app/Contents/Resources/llama-cpp \
-            build/export/LokalBot.app/Contents/Resources/sherpa-onnx; do
-            [[ -d "$root" ]] || continue
-            while IFS= read -r -d '' item; do
-              file -b "$item" | grep -q 'Mach-O' || continue
-              /usr/bin/codesign --force --sign "$identity_hash" --keychain "$keychain" \
-                --timestamp --options runtime "$item"
-            done < <(find "$root" -type f \( -perm -111 -o -name '*.dylib' \) -print0)
-          done
-          /usr/bin/codesign --force --sign "$identity_hash" --keychain "$keychain" \
-            --timestamp --options runtime --entitlements LokalBot/LokalBot.entitlements \
-            build/export/LokalBot.app
-          cleanup_signing_authority
-          trap - EXIT
-
-      - name: Verify exported signatures and secure timestamps
-        env:
-          APPLE_TEAM_ID: ${{ secrets.NOTARY_APPLE_TEAM_ID }}
-        run: |
-          python3 Scripts/ci/release-candidate.py verify-app
-          codesign --display --verbose=2 build/export/LokalBot.app 2>&1 | grep -Fx "TeamIdentifier=$APPLE_TEAM_ID"
-          codesign --verify --deep --strict --verbose=2 build/export/LokalBot.app
-          missing_timestamp=0
-          while IFS= read -r -d '' item; do
-            file -b "$item" | grep -q 'Mach-O' || continue
-            if ! codesign --display --verbose=2 "$item" 2>&1 | grep -q '^Timestamp='; then
-              echo "::error::Missing secure timestamp: $item" >&2
-              missing_timestamp=1
-            fi
-          done < <(find build/export/LokalBot.app -type f \( -perm -111 -o -name '*.dylib' \) -print0)
-          if (( missing_timestamp )); then exit 1; fi
 
       - name: Package signed candidate for later publication
         if: github.event_name == 'workflow_dispatch'
@@ -361,25 +256,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 Scripts/ci/release-candidate.py gates
 
-      # Staple the app itself (not just the DMG) so first launch succeeds
-      # offline after drag-install.
-      - name: Notarize + staple the app
-        if: github.event_name == 'push'
-        env:
-          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          NOTARY_APPLE_TEAM_ID: ${{ secrets.NOTARY_APPLE_TEAM_ID }}
-          NOTARY_APPLE_PWD: ${{ secrets.NOTARY_APPLE_PWD }}
-        run: |
-          ditto -c -k --keepParent build/export/LokalBot.app build/LokalBot-app.zip
-          xcrun notarytool submit build/LokalBot-app.zip \
-            --apple-id "$NOTARY_APPLE_ID" \
-            --team-id "$NOTARY_APPLE_TEAM_ID" \
-            --password "$NOTARY_APPLE_PWD" \
-            --wait
-          xcrun stapler staple build/export/LokalBot.app
-          xcrun stapler validate build/export/LokalBot.app
-          spctl --assess --type execute --verbose=2 build/export/LokalBot.app
-
       - name: Build styled DMG
         if: github.event_name == 'push'
         run: |
@@ -390,60 +266,11 @@ jobs:
             --app build/export/LokalBot.app \
             --output build/LokalBot.dmg
 
-      - name: Sign, notarize + staple the DMG
+      - name: Verify ad hoc app and DMG
         if: github.event_name == 'push'
-        env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
-          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          NOTARY_APPLE_TEAM_ID: ${{ secrets.NOTARY_APPLE_TEAM_ID }}
-          NOTARY_APPLE_PWD: ${{ secrets.NOTARY_APPLE_PWD }}
-          KEYCHAIN_PWD: ${{ secrets.KEYCHAIN_PWD }}
         run: |
-          umask 077
-          keychain="$RUNNER_TEMP/release-dmg-signing.keychain-db"
-          certificate="$RUNNER_TEMP/release-dmg-signing.p12"
-          cleanup_signing_authority() {
-            security lock-keychain "$keychain" >/dev/null 2>&1 || true
-            security delete-keychain "$keychain" >/dev/null 2>&1 || true
-            rm -f "$certificate"
-            security list-keychains -d user -s login.keychain-db >/dev/null 2>&1 || true
-          }
-          trap cleanup_signing_authority EXIT
-          cleanup_signing_authority
-          security create-keychain -p "$KEYCHAIN_PWD" "$keychain"
-          security set-keychain-settings -lut 300 "$keychain"
-          security unlock-keychain -p "$KEYCHAIN_PWD" "$keychain"
-          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$certificate"
-          security import "$certificate" -k "$keychain" \
-            -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
-          rm -f "$certificate"
-          security set-key-partition-list -S apple-tool:,apple: -s \
-            -k "$KEYCHAIN_PWD" "$keychain" > /dev/null
-          # codesign reaches the private key through the search list, even
-          # with --keychain; cleanup restores the login-only list.
-          security list-keychains -d user -s "$keychain" login.keychain-db
-          identity_hash="$(security find-identity -v -p codesigning "$keychain" | \
-            awk -v team="($NOTARY_APPLE_TEAM_ID)" '$0 ~ /Developer ID Application/ && index($0, team) {print $2}')"
-          if [[ ! "$identity_hash" =~ ^[0-9A-F]{40}$ ]]; then
-            echo '::error::The imported .p12 must contain exactly one usable Developer ID Application identity for this team.' >&2
-            exit 1
-          fi
-          codesign --force --sign "$identity_hash" --keychain "$keychain" \
-            --timestamp build/LokalBot.dmg
-          cleanup_signing_authority
-          trap - EXIT
-
-          codesign --verify --strict --verbose=2 build/LokalBot.dmg
-          xcrun notarytool submit build/LokalBot.dmg \
-            --apple-id "$NOTARY_APPLE_ID" \
-            --team-id "$NOTARY_APPLE_TEAM_ID" \
-            --password "$NOTARY_APPLE_PWD" \
-            --wait
-          xcrun stapler staple build/LokalBot.dmg
-          xcrun stapler validate build/LokalBot.dmg
-          spctl --assess --type open --context context:primary-signature \
-            --verbose=2 build/LokalBot.dmg
+          codesign --verify --deep --strict --verbose=2 build/export/LokalBot.app
+          hdiutil verify build/LokalBot.dmg
 
       # sign_update ships in Sparkle's release tarball; the SwiftPM checkout
       # used for the app build doesn't expose it on PATH. Same 2.10.0 pin as
@@ -458,8 +285,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/sparkle"
           tar -xJf "$RUNNER_TEMP/Sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
 
-      # LAST signing step: the Sparkle signature covers the exact stapled DMG
-      # bytes, so nothing may touch the DMG after this. The private key exists
+      # LAST signing step: the Sparkle signature covers the exact DMG bytes,
+      # so nothing may touch the DMG after this. The private key exists
       # only as a temp file for the duration of this step.
       - name: Sparkle-sign + generate appcast
         if: github.event_name == 'push'
@@ -527,13 +354,6 @@ jobs:
             --clobber \
             "build/$DMG_NAME" build/appcast.xml
 
-      - name: Delete temp keychain
-        if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/release-app-signing.keychain-db" || true
-          security delete-keychain "$RUNNER_TEMP/release-dmg-signing.keychain-db" || true
-          rm -f "$RUNNER_TEMP/release-app-signing.p12" "$RUNNER_TEMP/release-dmg-signing.p12"
-          security list-keychains -d user -s login.keychain-db
 
   # The Linux and Windows archives build while the macOS job runs, from the
   # same tag, without any secret.

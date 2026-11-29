@@ -1,0 +1,46 @@
+name: Sparkle headless upgrade
+
+on:
+  push:
+    branches: [codex/sparkle-fork-updates]
+  pull_request:
+    branches: [master, dev]
+    paths:
+      - "LokalBot/**"
+      - "project.yml"
+      - "Scripts/test/sparkle-headless-upgrade.sh"
+      - ".github/workflows/sparkle-headless-upgrade.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sparkle-headless-upgrade-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  upgrade:
+    name: Sparkle installs build 2 over build 1 (ad hoc)
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: "26.4.1"
+
+      - name: Install build tools
+        run: |
+          brew install xcodegen cmake
+          xcodegen --version
+          cmake --version
+
+      - name: Run isolated Sparkle update test
+        run: bash Scripts/test/sparkle-headless-upgrade.sh

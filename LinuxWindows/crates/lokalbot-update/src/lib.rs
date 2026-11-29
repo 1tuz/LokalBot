@@ -16,9 +16,9 @@ pub use feed::Feed;
 pub use signature::{PublicKey, SecretKey, SignatureError};
 pub use version::Version;
 
-pub const REPOSITORY: &str = "stevyhacker/lokalbot";
-pub const FEED_BASE_URL: &str = "https://github.com/stevyhacker/lokalbot/releases/latest/download";
-pub const PUBLIC_KEY: &str = "R1A2lIfQ82UnkmUd12kwgpiS3tOlb6D0pVK8sKSrZdA=";
+pub const REPOSITORY: &str = "1tuz/LokalBot";
+pub const FEED_BASE_URL: &str = "https://github.com/1tuz/LokalBot/releases/latest/download";
+pub const PUBLIC_KEY: &str = "a4Mtu93zOWEGjn5F2T+TAs6E9Zr+Ha55gRry5/+Ebz8=";
 pub const PLATFORMS: [&str; 2] = ["linux-x86_64", "windows-x86_64"];
 
 pub fn platform() -> Option<&'static str> {
@@ -45,11 +45,11 @@ mod tests {
     fn feed_urls_follow_sparkles_appcast() {
         assert_eq!(
             feed_url("windows-x86_64"),
-            "https://github.com/stevyhacker/lokalbot/releases/latest/download/windows-x86_64.json"
+            "https://github.com/1tuz/LokalBot/releases/latest/download/windows-x86_64.json"
         );
         assert_eq!(
             release_page(&Version::new(0, 10, 11)),
-            "https://github.com/stevyhacker/lokalbot/releases/tag/v0.10.11"
+            "https://github.com/1tuz/LokalBot/releases/tag/v0.10.11"
         );
         if cfg!(all(
             any(target_os = "linux", windows),
