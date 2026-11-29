@@ -281,7 +281,7 @@ private struct SpeechRuntimeStubReply {
     }
 }
 
-private final class SpeechRuntimeStubURLProtocol: URLProtocol, @unchecked Sendable {
+private class SpeechRuntimeStubURLProtocol: URLProtocol, @unchecked Sendable {
     private final class State: @unchecked Sendable {
         let lock = NSLock()
         var requests: [SpeechRuntimeStubRequest] = []
