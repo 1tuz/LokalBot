@@ -58,7 +58,7 @@ xcodebuild -project "$SPARKLE_CHECKOUT/Sparkle.xcodeproj" -scheme sparkle-cli \
 
 GENERATE_KEYS="$(find "$ROOT/.build/SourcePackages/artifacts/sparkle" -type f -path '*/Sparkle/bin/generate_keys' -print -quit)"
 SIGN_UPDATE="$(find "$ROOT/.build/SourcePackages/artifacts/sparkle" -type f -path '*/Sparkle/bin/sign_update' -print -quit)"
-SPARKLE_CLI="$BIN_DIR/sparkle-cli"
+SPARKLE_CLI="$BIN_DIR/sparkle.app/Contents/MacOS/sparkle"
 [[ -x "$GENERATE_KEYS" && -x "$SIGN_UPDATE" && -x "$SPARKLE_CLI" ]] || {
   echo "Sparkle tools were not found after resolving/building the pinned package" >&2
   exit 1
