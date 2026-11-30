@@ -2,6 +2,11 @@
 set -euo pipefail
 umask 077
 
+if [[ "${CI:-}" != true || -z "${RUNNER_TEMP:-}" ]]; then
+  echo "Run this upgrade test only on an isolated CI runner." >&2
+  exit 2
+fi
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
@@ -84,8 +89,8 @@ build_app() {
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_version" "$destination/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $PUBLIC_KEY" "$destination/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :SUFeedURL https://updates.invalid/ci-only.xml" "$destination/Contents/Info.plist"
-  codesign --force --deep --sign - --timestamp=none "$destination"
-  codesign --verify --deep --strict "$destination"
+  bash Scripts/build/sign-adhoc-app.sh "$destination"
+  "$destination/Contents/MacOS/LokalBot" --event-taps >/dev/null
 }
 
 APP_V1="$TEST_ROOT/LokalBot-0.0.1.app"

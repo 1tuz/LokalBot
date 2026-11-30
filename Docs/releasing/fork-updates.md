@@ -1,5 +1,7 @@
 # Update signing and data identity in the fork
 
+The ad hoc build disables Hardened Runtime library validation so its bundled native libraries can load without an Apple Team ID. This weakens protection against loading untrusted libraries. Sparkle's Ed25519 signature authenticates update archives; it does not replace macOS code signing or notarization.
+
 The fork uses its own Sparkle feed and Ed25519 key. Its macOS feed is
 `https://github.com/1tuz/LokalBot/releases/latest/download/appcast.xml`. The
 public key is pinned in `project.yml`, `LokalBot/Info.plist`, and the shared

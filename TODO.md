@@ -43,7 +43,21 @@ published. The operational contract and current transcription selections are in
 - [ ] Build and run focused quality, capture/restart, SpeechCast, Screenpipe, and memory-pressure
   checks on the exact revision that includes the changes. Add hosted coverage for checks that are
   too heavy or hardware-specific locally.
-- [ ] At this checkpoint, the LokalBot integration baseline is `329dc040`. The full app build/test
-  is blocked by missing `rustup` and an invalid current XCFramework cache hash. This TODO-only
-  change is not an app build or product test; rerun the required checks after the prerequisites and
-  cache are repaired, and record the exact tested commit.
+
+### 2026-11-30 checkpoint
+
+- The integration branch starts from fork `master` `8e037e20`, includes upstream `master`
+  `d0c7af34`, and selects the Speech Runtime model ID from its live catalog. The later fork update
+  fixes from `codex/sparkle-fork-updates` were merged without replacing catalog-based selection;
+  that source pull request remains open.
+- Passed `Scripts/tests/test_generate_appcast.py` (6), `test_release_installer.py` (11),
+  `test_release_signing_boundary.py` (4), `test_ci_preflight.py` (43), and `git diff --cached
+  --check` on the merge candidate. The Sparkle headless upgrade itself is configured for hosted CI
+  and has not been run locally.
+- A focused `xcodebuild test` attempt with `SpeechRuntimeEngineTests`, `ModelSettingsTests`,
+  `ModelCatalogTests`, `UkrainianTranscriptionTests`, and
+  `ProcessingPipelineAutomationGateTests` is still required. The existing local Rust 1.99.1
+  toolchain and Apple targets are present, but the attempt did not reach compilation: SwiftPM was
+  cloning uncached dependencies, `swift-collections` failed with an RPC reset/early EOF, and
+  resolution remained at `FluidAudio`. No Swift test or app build is claimed. No local UI tests
+  were run.
