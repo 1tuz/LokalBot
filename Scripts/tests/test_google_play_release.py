@@ -707,7 +707,8 @@ class GooglePlayWorkflowBoundaryTests(unittest.TestCase):
 
     def test_release_workflow_wires_google_play_and_keeps_downstream_linux_windows_jobs_running(self):
         play_call = self.release_wf.split("\n  android-play:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("if: github.repository == 'stevyhacker/LokalBot' && github.event_name == 'push' && !contains(github.ref_name, '-')", play_call)
+        self.assertIn("if: github.event_name == 'push' && !contains(github.ref_name, '-')", play_call)
+        self.assertNotIn("github.repository", play_call)
         self.assertIn("needs: [release, android]", play_call)
         self.assertIn("uses: ./.github/workflows/google-play.yml", play_call)
         self.assertIn("id-token: write", play_call)
