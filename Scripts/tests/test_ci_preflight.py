@@ -21,6 +21,8 @@ bump_spec.loader.exec_module(bump_version)
 STAGED = ("project.yml\nLokalBot/Info.plist\nLinuxWindows/Cargo.toml\nLinuxWindows/Cargo.lock\n"
           "Companion/android/app/build.gradle.kts\nCompanion/ios/project.yml\n"
           "Scripts/release/release-notes/v0.8.1.md")
+SPARKLE_KEY = "R1A2lIfQ82UnkmUd12kwgpiS3tOlb6D0pVK8sKSrZdA="
+SPARKLE_FEED = "https://github.com/1tuz/LokalBot/releases/latest/download/appcast.xml"
 PORT_LOCK = """version = 4
 
 [[package]]
@@ -49,9 +51,11 @@ class ReleaseMetadataTests(unittest.TestCase):
         (self.root / "LokalBot").mkdir()
         (self.root / "Scripts/release/release-notes").mkdir(parents=True)
         (self.root / "LokalBot/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleShortVersionString": "0.8.1", "CFBundleVersion": "31", "SUPublicEDKey": "a2V5"}))
+            "CFBundleShortVersionString": "0.8.1", "CFBundleVersion": "31", "SUPublicEDKey": SPARKLE_KEY,
+            "SUFeedURL": SPARKLE_FEED}))
         (self.root / "project.yml").write_text(
-            '        CFBundleShortVersionString: "0.8.1"\n        CFBundleVersion: "31"\n')
+            '        CFBundleShortVersionString: "0.8.1"\n        CFBundleVersion: "31"\n'
+            f'        SUFeedURL: {SPARKLE_FEED}\n        SUPublicEDKey: {SPARKLE_KEY}\n')
         self.notes = self.root / "Scripts/release/release-notes/v0.8.1.md"
         self.notes.write_text('- Faster releases.\n\nhttps://github.com/stevyhacker/lokalbot/compare/v0.8.0...v0.8.1\n')
         (self.root / "LinuxWindows").mkdir()
@@ -77,7 +81,7 @@ class ReleaseMetadataTests(unittest.TestCase):
             f'[workspace]\nmembers = ["crates/*"]\n\n[workspace.package]\nversion = "{version}"\nedition = "2024"\n'
             '\n[workspace.dependencies]\nserde = { version = "1" }\n')
         (self.root / "LinuxWindows/Cargo.lock").write_text(PORT_LOCK.format(version=lock_version or version))
-        self.write_update_key("a2V5")
+        self.write_update_key(SPARKLE_KEY)
 
     def write_update_key(self, key):
         source = self.root / "LinuxWindows/crates/lokalbot-update/src/lib.rs"
@@ -136,9 +140,11 @@ class ReleaseMetadataTests(unittest.TestCase):
 
     def release(self, version, notes):
         (self.root / "LokalBot/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleShortVersionString": version, "CFBundleVersion": "31", "SUPublicEDKey": "a2V5"}))
+            "CFBundleShortVersionString": version, "CFBundleVersion": "31", "SUPublicEDKey": SPARKLE_KEY,
+            "SUFeedURL": SPARKLE_FEED}))
         (self.root / "project.yml").write_text(
-            f'        CFBundleShortVersionString: "{version}"\n        CFBundleVersion: "31"\n')
+            f'        CFBundleShortVersionString: "{version}"\n        CFBundleVersion: "31"\n'
+            f'        SUFeedURL: {SPARKLE_FEED}\n        SUPublicEDKey: {SPARKLE_KEY}\n')
         self.write_port(version)
         self.write_android(version, "31")
         self.write_ios(version, "31")
@@ -295,11 +301,25 @@ class ReleaseMetadataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SUPublicEDKey"):
             preflight.validate(self.root, metadata_only=True)
 
+    def test_release_preflight_fails_closed_until_sparkle_key_is_configured(self):
+        info = plistlib.loads((self.root / "LokalBot/Info.plist").read_bytes())
+        info["SUPublicEDKey"] = preflight.SPARKLE_KEY_PLACEHOLDER
+        (self.root / "LokalBot/Info.plist").write_bytes(plistlib.dumps(info))
+        self.write_update_key(preflight.SPARKLE_KEY_PLACEHOLDER)
+        (self.root / "project.yml").write_text(
+            '        CFBundleShortVersionString: "0.8.1"\n        CFBundleVersion: "31"\n'
+            f'        SUFeedURL: {SPARKLE_FEED}\n'
+            f'        SUPublicEDKey: {preflight.SPARKLE_KEY_PLACEHOLDER}\n')
+        self.assertEqual(preflight.validate(self.root, metadata_only=True), ("0.8.1", "31", None))
+        with self.assertRaisesRegex(ValueError, "Generate a Sparkle key"):
+            preflight.validate(self.root)
+
     def test_bump_writes_every_version_source(self):
         (self.root / "LokalBot/Info.plist").write_text(
             "<plist><dict>\n\t<key>CFBundleShortVersionString</key>\n\t<string>0.8.1</string>\n"
             "\t<key>CFBundleVersion</key>\n\t<string>31</string>\n"
-            "\t<key>SUPublicEDKey</key>\n\t<string>a2V5</string>\n</dict></plist>\n")
+            f"\t<key>SUPublicEDKey</key>\n\t<string>{SPARKLE_KEY}</string>\n"
+            f"\t<key>SUFeedURL</key>\n\t<string>{SPARKLE_FEED}</string>\n</dict></plist>\n")
         self.assertEqual(bump_version.bump(self.root, "0.9.0", "32"), ("0.9.0", "32", None))
         info = plistlib.loads((self.root / "LokalBot/Info.plist").read_bytes())
         self.assertEqual((info["CFBundleShortVersionString"], info["CFBundleVersion"]), ("0.9.0", "32"))

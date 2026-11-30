@@ -67,14 +67,25 @@ final class AppUpdateManager: ObservableObject {
     }
 
     private var hasUsableConfiguration: Bool {
-        guard let feed = configuredString("SUFeedURL"),
-              let url = URL(string: feed), url.scheme != nil,
-              !feed.contains("OWNER/REPO") else {
-            lokalbotLog("Sparkle: missing/placeholder SUFeedURL.")
+        guard Self.isUsableConfiguration(
+            feed: configuredString("SUFeedURL"),
+            publicKey: configuredString("SUPublicEDKey")) else {
+            lokalbotLog("Sparkle: updater feed or public key is missing, invalid, or not pinned to this build's repository.")
             return false
         }
-        guard let key = configuredString("SUPublicEDKey"), key != Self.publicKeyPlaceholder else {
-            lokalbotLog("Sparkle: missing/placeholder SUPublicEDKey.")
+        return true
+    }
+
+    static func isUsableConfiguration(feed: String?, publicKey: String?) -> Bool {
+        guard let feed, let components = URLComponents(string: feed),
+              components.scheme == "https", components.host == "github.com",
+              components.port == nil, components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.path.range(
+                of: #"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/latest/download/appcast\.xml$"#,
+                options: .regularExpression) != nil,
+              let publicKey, publicKey != publicKeyPlaceholder,
+              let keyBytes = Data(base64Encoded: publicKey), keyBytes.count == 32 else {
             return false
         }
         return true

@@ -156,7 +156,9 @@ fn verify(options: &Options) -> Result<String> {
     }
     let key = match options.optional("public-key") {
         Some(key) => PublicKey::from_base64(key)?,
-        None => PublicKey::embedded(),
+        None => {
+            PublicKey::embedded().context("the embedded update public key is not configured")?
+        }
     };
     key.verify(&bytes, &feed.signature)?;
     Ok(format!(
@@ -218,11 +220,11 @@ mod tests {
         let feed: Feed = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
         assert_eq!(
             feed.url,
-            "https://github.com/stevyhacker/lokalbot/releases/download/v0.10.11/LokalBot-0.10.11-windows-x86_64.zip"
+            "https://github.com/1tuz/LokalBot/releases/download/v0.10.11/LokalBot-0.10.11-windows-x86_64.zip"
         );
         assert_eq!(
             feed.release_notes_url,
-            "https://github.com/stevyhacker/lokalbot/releases/tag/v0.10.11"
+            "https://github.com/1tuz/LokalBot/releases/tag/v0.10.11"
         );
         assert_eq!(feed.minimum_version, "0.10.10");
         let verify = format!(
@@ -240,11 +242,13 @@ mod tests {
     fn refuses_a_key_mismatch_and_misnamed_archives() {
         let temp = tempfile::tempdir().unwrap();
         let key_file = temp.path().join("key");
-        std::fs::write(
-            &key_file,
-            base64::engine::general_purpose::STANDARD.encode([5u8; 32]),
-        )
-        .unwrap();
+        let key_text = base64::engine::general_purpose::STANDARD.encode([5u8; 32]);
+        std::fs::write(&key_file, &key_text).unwrap();
+        let different_key = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        let expected_public_key = SecretKey::from_sparkle(&different_key)
+            .unwrap()
+            .public_key()
+            .to_base64();
         let archive = temp.path().join("LokalBot-0.10.11-linux-x86_64.tar.gz");
         std::fs::write(&archive, b"tar bytes").unwrap();
         let output = temp.path().join("feed.json");
@@ -257,7 +261,7 @@ mod tests {
             )))
         };
         let error = sign(
-            &format!("--expect-public-key {}", lokalbot_update::PUBLIC_KEY),
+            &format!("--expect-public-key {expected_public_key}"),
             "0.10.11",
         )
         .unwrap_err();

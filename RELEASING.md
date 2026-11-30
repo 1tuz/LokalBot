@@ -1,6 +1,6 @@
 # Releasing LokalBot (Sparkle)
 
-Practical runbook for cutting a notarized LokalBot release and publishing a
+Practical runbook for cutting an ad hoc signed LokalBot release and publishing a
 Sparkle update. The same tag also ships the Linux and Windows app with its own
 signed update feeds ([Linux and Windows](Docs/releasing/linux-and-windows.md)) and the Android
 app as a signed APK and, when `PLAY_PUBLISH=true`, a signed Google Play App Bundle
@@ -29,26 +29,20 @@ The release tooling lives in
 
 ## Mental model (keep this)
 
-Two independent signing systems — never mix them:
-
-1. **Apple signing** (`codesign` + `notarytool` + `stapler`) → lets macOS *run* the app.
-2. **Sparkle signing** (Ed25519 `sign_update`) → lets installed copies *trust the update*.
-
-Apple checks the app/DMG bytes; Sparkle checks the DMG bytes against `SUPublicEDKey`.
-Because Sparkle hashes the *final* bytes, it is always the **last** step — after
-notarization and stapling, with no further edits to the DMG.
+The fork uses ad hoc Apple code signatures and Sparkle Ed25519 signatures. The ad hoc signature seals the app but does not establish a trusted publisher identity for macOS. Sparkle checks update bytes against `SUPublicEDKey`; because it hashes the final DMG bytes, appcast generation is the last step and the DMG must not change afterward.
 
 ---
 
 ## Current config
 
-- Product: **LokalBot** · bundle id `me.dotenv.LokalBot` · team `3N8B4562P4`
+- Product: **LokalBot** · bundle id `me.dotenv.LokalBot`
 - Xcode project `LokalBot.xcodeproj` · schemes `LokalBot` (prod), `LokalBot Dev` (dev)
 - Sparkle feed (`SUFeedURL`):
-  `https://github.com/stevyhacker/lokalbot/releases/latest/download/appcast.xml`
+  `https://github.com/1tuz/LokalBot/releases/latest/download/appcast.xml`
 - Feed file name: **`appcast.xml`** (uploaded as a GitHub Release asset, not Pages)
-- Public key (`SUPublicEDKey`):
-  `R1A2lIfQ82UnkmUd12kwgpiS3tOlb6D0pVK8sKSrZdA=`
+- Public key (`SUPublicEDKey`): `a4Mtu93zOWEGjn5F2T+TAs6E9Zr+Ha55gRry5/+Ebz8=`
+- Fork key setup, release gates, and data-identity risks:
+  [Fork updates](Docs/releasing/fork-updates.md)
 
 The private Sparkle key is a secret. **Never commit it.**
 
@@ -58,7 +52,7 @@ The private Sparkle key is a secret. **Never commit it.**
 
 These have their own pages under [`Docs/releasing/`](Docs/releasing/):
 
-- [One-time setup](Docs/releasing/one-time-setup.md): the GitHub repository, the Sparkle key pair, the Developer ID certificate and notarization credentials.
+- [One-time setup](Docs/releasing/one-time-setup.md): the GitHub repository and platform release credentials.
 - [Linux and Windows](Docs/releasing/linux-and-windows.md): the port's signed archives and update feeds, third-party licenses, AUR, Scoop and winget.
 - [Windows code signing](Docs/releasing/windows-signing.md): SignPath Foundation Authenticode signing for Windows binaries and the Inno Setup installer.
 - [Linux package repositories](Docs/releasing/linux-package-repos.md): the signed apt and dnf repositories at pkg.lokalbot.com and their key.
@@ -284,8 +278,9 @@ runs on that exact trusted master SHA and verifies source/tree, version/build,
 Xcode, architecture, lockfile, run identity and archive digest before reuse.
 A missing/expired preparation uses the existing cold archive flow; a mismatched
 artifact fails. A changed candidate requires new push validation and preparation.
-Preparation artifacts expire after seven days. Final signing/notarization,
-stapling, Sparkle signing and independent download verification remain mandatory.
+Preparation artifacts expire after seven days. Before pushing a tag, verify a
+Sparkle update between two builds; a successful CI build does not prove that
+an installed app accepts and applies its update.
 
 For hosted comparison of the retained capture timer:
 
@@ -297,10 +292,17 @@ Its visual artifacts retain all 78 cases under a separate comparison check; it
 cannot satisfy the default full UI release gate. Default captures require ready route content and
 window geometry before the preserved one-second compositing delay.
 
-### 2. Archive + export a Developer ID build
+### 2. Build the hardened runtime app ad hoc
 
-Hardened Runtime must be ON for notarization (the project default is OFF for
-fast local builds), so pass it on the archive command:
+The fork does not use Developer ID signing or notarization. This keeps release
+credentials to the Sparkle Ed25519 key, but macOS does not recognize an ad hoc
+signature as a trusted publisher. A downloaded app may be blocked by Gatekeeper,
+and ad hoc signatures do not provide a stable Apple Team ID for in-place
+replacement or preservation of TCC permissions. Do not describe this artifact
+as notarized or Gatekeeper-approved.
+
+CI archives the production app for Apple Silicon with Hardened Runtime enabled
+and ad hoc signing, then verifies the bundle signature:
 
 ```sh
 xcodebuild archive \
@@ -308,50 +310,23 @@ xcodebuild archive \
   -scheme LokalBot \
   -configuration Release \
   -archivePath build/LokalBot.xcarchive \
-  -allowProvisioningUpdates \
   ENABLE_HARDENED_RUNTIME=YES \
-  ARCHS=arm64
+  ARCHS=arm64 \
+  CODE_SIGN_STYLE=Manual \
+  CODE_SIGN_IDENTITY="-"
+mkdir -p build/export
+ditto build/LokalBot.xcarchive/Products/Applications/LokalBot.app build/export/LokalBot.app
+codesign --force --deep --sign - --options runtime \
+  --entitlements LokalBot/LokalBot.entitlements build/export/LokalBot.app
+codesign --verify --deep --strict --verbose=2 build/export/LokalBot.app
 ```
 
-The release is Apple Silicon only. Keep `ARCHS=arm64`: the bundled native
-runtimes and the speech package do not provide a supported `x86_64` release
-slice.
+The bundled native runtimes and speech stack are Apple Silicon only, so keep
+`ARCHS=arm64`. Sparkle archive signing is independent of macOS code signing: the
+Ed25519 signature authenticates downloaded update bytes but does not establish
+Gatekeeper trust, preserve the Apple signing identity, or guarantee TCC grants.
 
-Create `build/exportOptions.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>method</key><string>developer-id</string>
-  <key>teamID</key><string>3N8B4562P4</string>
-  <key>signingStyle</key><string>automatic</string>
-</dict>
-</plist>
-```
-
-Export the signed app to `build/export/LokalBot.app` (the default the DMG
-builder looks for):
-
-```sh
-xcodebuild -exportArchive \
-  -archivePath build/LokalBot.xcarchive \
-  -exportPath build/export \
-  -exportOptionsPlist build/exportOptions.plist
-```
-
-### 3. Notarize + staple the app
-
-Stapling the app (not just the DMG) lets first launch succeed offline:
-
-```sh
-ditto -c -k --keepParent build/export/LokalBot.app build/LokalBot-app.zip
-xcrun notarytool submit build/LokalBot-app.zip --keychain-profile "LokalBot-notary" --wait
-xcrun stapler staple build/export/LokalBot.app
-```
-
-### 4. Build the styled DMG
+### 3. Build the styled DMG
 
 ```sh
 python3 -m venv /tmp/LokalBot-dmg-venv
@@ -359,6 +334,7 @@ python3 -m venv /tmp/LokalBot-dmg-venv
 /tmp/LokalBot-dmg-venv/bin/python3 Scripts/release/build_release_dmg.py \
   --app build/export/LokalBot.app \
   --output build/LokalBot.dmg
+hdiutil verify build/LokalBot.dmg
 ```
 
 Keep `dmgbuild` inside the venv. Homebrew Python is PEP 668-managed and rejects
@@ -369,18 +345,6 @@ drag-to-install icon layout, and reuses the bundle's `AppIcon.icns` as the
 volume icon. Pass `--background path/to/dmg_background.png` (with an optional
 sibling `@2x` for HiDPI) for custom art.
 
-### 5. Notarize + staple the DMG
-
-```sh
-codesign --force --sign "Developer ID Application" --timestamp build/LokalBot.dmg
-codesign --verify --strict --verbose=2 build/LokalBot.dmg
-xcrun notarytool submit build/LokalBot.dmg --keychain-profile "LokalBot-notary" --wait
-xcrun stapler staple build/LokalBot.dmg
-xcrun stapler validate build/LokalBot.dmg
-spctl --assess --type open --context context:primary-signature \
-  --verbose=2 build/LokalBot.dmg
-```
-
 ### 6. Sparkle-sign + generate the appcast (LAST)
 
 No edits to the DMG after this point — the signature covers these exact bytes:
@@ -390,7 +354,7 @@ python3 Scripts/release/generate_appcast.py \
   --archive build/LokalBot.dmg \
   --archive-filename LokalBot-1.0.0-macos-arm64.dmg \
   --app build/export/LokalBot.app \
-  --repo stevyhacker/lokalbot \
+  --repo 1tuz/LokalBot \
   --output build/appcast.xml
   # --ed-key-file ~/secure/LokalBot-sparkle-key.txt   # only if the key isn't in your Keychain
 ```
@@ -398,9 +362,11 @@ python3 Scripts/release/generate_appcast.py \
 The script reads `CFBundleShortVersionString` / `CFBundleVersion` from the app,
 locates `sign_update` (via `--sign-update-tool`, `$SPARKLE_BIN`, your PATH,
 `xcrun`, or DerivedData), signs the DMG, and renders `appcast.xml` with the
-enclosure URL `https://github.com/stevyhacker/lokalbot/releases/download/v1.0.0/LokalBot-1.0.0-macos-arm64.dmg`.
+enclosure URL `https://github.com/1tuz/LokalBot/releases/download/v1.0.0/LokalBot-1.0.0-macos-arm64.dmg`.
 The DMG is published as `LokalBot-<version>-macos-arm64.dmg`, like the Linux and
 Windows files, so `--archive-filename` must match the name you upload in step 7.
+The fork's end-user `curl | bash` installation path and its identity checks are
+documented in [the macOS release installer guide](Docs/releasing/macos-installer.md).
 
 The download URL's tag defaults to `v<short-version>`. If you're publishing
 under a pre-release tag (step 7), pass it explicitly — e.g.
@@ -443,25 +409,23 @@ on GitHub and won't become "Latest"; tag without a suffix for a stable release.
 
 ## CI release
 
-A tag-triggered GitHub Actions workflow (`.github/workflows/release.yml`)
-automates the flow above. It resolves packages, validates native vendors, and
-builds an ad-hoc archive before any Developer ID identity is available. A
-temporary keychain exists only while Xcode exports and seals the finished app,
-then is deleted. The DMG uses a separate short-lived keychain that is deleted
-immediately after `codesign`, before notarization. The workflow then notarizes
-and staples, downloads the Sparkle tarball for `sign_update`, runs
-`generate_appcast.py`, and uploads `LokalBot-<version>-macos-arm64.dmg` and
-`appcast.xml` to the Release.
+The tag-triggered GitHub Actions workflow (`.github/workflows/release.yml`)
+validates release gates, builds the hardened runtime app ad hoc, packages the
+DMG, signs the DMG with Sparkle's Ed25519 key, generates `appcast.xml`, and
+uploads both assets to the GitHub Release. It does not import Apple signing
+credentials, notarize, or staple. The only required macOS secret is
+`SPARKLE_PRIVATE_KEY`; it is written to a temporary file for appcast generation
+and also signs the Linux and Windows update feeds. Never commit the private key.
+
+The workflow supports a manual preparation dispatch on `master`; it creates a
+short-lived app artifact for the exact validated candidate but does not publish.
+A tag push is the publication action. Do not push a release tag until the
+update is verified between two builds and the candidate is reviewed.
+
 Jobs beside it build, sign and attach the Linux and Windows archives and feeds
 ([Linux and Windows](Docs/releasing/linux-and-windows.md)) and the Android APK
-([Android](Docs/releasing/android.md)); the manual steps above cover macOS only.
-Required repo secrets:
-
-- `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PWD`, `KEYCHAIN_PWD`
-- `NOTARY_APPLE_ID`, `NOTARY_APPLE_TEAM_ID`, `NOTARY_APPLE_PWD`
-- `SPARKLE_PRIVATE_KEY` (the base64 Ed25519 private key; written to a temp file
-  and passed to `generate_appcast.py --ed-key-file`, and to
-  `LinuxWindows/scripts/release-feeds.sh` for the Linux and Windows feeds)
+([Android](Docs/releasing/android.md)). Android, Google Play, and App Store
+secrets remain as documented in their platform guides.
 
 Optional: `AUR_SSH_PRIVATE_KEY`, the AUR account's SSH key that lets the
 release push the `lokalbot-bin` AUR package once the `AUR_PUBLISH` repository
@@ -471,66 +435,30 @@ Optional, with no secret: the `MCP_REGISTRY_PUBLISH` repository variable set to
 `false` keeps stable releases out of the official MCP Registry; without it each
 one is listed ([MCP Registry](Docs/releasing/mcp-registry.md)).
 
-`ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD` sign the Android APK.
-A release has no APK until its key is set up, and a missing secret fails the
-job after that ([Android](Docs/releasing/android.md)).
-
-Optional: `PLAY_UPLOAD_KEYSTORE_BASE64`, `PLAY_UPLOAD_KEYSTORE_PASSWORD` (plus
-optional `PLAY_UPLOAD_KEY_ALIAS` and `PLAY_UPLOAD_KEY_PASSWORD`) and either
-`PLAY_SERVICE_ACCOUNT_JSON` or keyless GitHub OIDC
-(`PLAY_WORKLOAD_IDENTITY_PROVIDER` and `PLAY_SERVICE_ACCOUNT_EMAIL`) let
-stable releases upload the signed `.aab` and R8 mapping to Google Play once the
-`PLAY_PUBLISH` repository variable is `true`
-([Google Play](Docs/releasing/android.md#google-play)).
+Optional: `PLAY_UPLOAD_KEYSTORE_BASE64`, `PLAY_UPLOAD_KEYSTORE_PASSWORD` and
+Google Play API/OIDC credentials enable Play publication when
+`PLAY_PUBLISH=true` ([Google Play](Docs/releasing/android.md#google-play)).
 
 Optional: `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID` and
-`APP_STORE_CONNECT_API_KEY` (an App Store Connect team key with the Admin role)
-let stable releases sign the iPhone and iPad app, upload it and submit it for
-review once the `APP_STORE_PUBLISH` repository variable is `true`
-([iPhone and iPad](Docs/releasing/ios.md)).
-
-Set the certificate and credential secrets without pasting them into source or
-shell history. `gh secret set NAME` prompts for the value securely:
-
-```sh
-base64 -i /path/to/Developer-ID-Application.p12 | \
-  gh secret set MACOS_CERTIFICATE --repo stevyhacker/lokalbot
-gh secret set MACOS_CERTIFICATE_PWD --repo stevyhacker/lokalbot
-gh secret set KEYCHAIN_PWD --repo stevyhacker/lokalbot
-gh secret set NOTARY_APPLE_ID --repo stevyhacker/lokalbot
-gh secret set NOTARY_APPLE_TEAM_ID --repo stevyhacker/lokalbot --body 3N8B4562P4
-gh secret set NOTARY_APPLE_PWD --repo stevyhacker/lokalbot
-gh secret set SPARKLE_PRIVATE_KEY --repo stevyhacker/lokalbot
-```
-
-`NOTARY_APPLE_PWD` is an app-specific password for the Apple ID, not the
-account's normal password.
+`APP_STORE_CONNECT_API_KEY` enable App Store submission when
+`APP_STORE_PUBLISH=true` ([iPhone and iPad](Docs/releasing/ios.md)).
 
 CI passes `--repo "$GITHUB_REPOSITORY"`. `generate_appcast.py` refuses to run
-without `--repo`, so a feed never points at the `OWNER/REPO` placeholder.
+without `--repo`, so the feed cannot point at an owner/repository placeholder.
 
 ## Sanity checks
 
 ```sh
-# Apple: app and DMG accepted by Gatekeeper
-spctl -a -t exec -vv build/export/LokalBot.app
-spctl -a -t open --context context:primary-signature -vv build/LokalBot.dmg
+# Verify app signature integrity. This does not imply Gatekeeper acceptance.
+codesign --verify --deep --strict --verbose=2 build/export/LokalBot.app
+hdiutil verify build/LokalBot.dmg
 
-# Stapling present (offline launch)
-xcrun stapler validate build/LokalBot.dmg
-
-# Sparkle: signature verifies against the public key
-sparkle-sign-update --verify "$(python3 - <<'PY'
-import re,sys
-print(re.search(r'edSignature="([^"]+)"', open('build/appcast.xml').read()).group(1))
-PY
-)" build/LokalBot.dmg
+# Sparkle: inspect the appcast's Ed25519 signature and confirm it with the
+# pinned Sparkle sign_update tool before release.
 
 # Installer layout: mounts in icon view, app above the Applications drop target
 hdiutil attach build/LokalBot.dmg
 ```
-
----
 
 ## Rules (important)
 

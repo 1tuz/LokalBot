@@ -1,4 +1,4 @@
-"""Static regression checks for the release signing-authority boundary."""
+"""Static checks for the fork's ad hoc Sparkle release workflow."""
 
 from pathlib import Path
 import unittest
@@ -16,50 +16,39 @@ def step(name: str) -> str:
 
 
 class ReleaseSigningBoundaryTests(unittest.TestCase):
-    def test_build_and_native_validation_finish_before_developer_id_import(self):
-        archive = step("Archive release payload without Developer ID authority")
-        signing = step("Export and seal app with short-lived Developer ID authority")
-        self.assertLess(WORKFLOW.index("Fetch llama.cpp vendor"), WORKFLOW.index(signing))
-        self.assertLess(WORKFLOW.index("Fetch sherpa-onnx vendor"), WORKFLOW.index(signing))
-        self.assertLess(WORKFLOW.index("Resolve Swift packages before unlocking signing authority"),
-                        WORKFLOW.index(signing))
-        self.assertLess(WORKFLOW.index(archive), WORKFLOW.index(signing))
+    def test_archive_and_export_use_hardened_runtime_ad_hoc_signing(self):
+        archive = step("Archive hardened runtime app ad hoc")
+        stage = step("Stage and verify ad hoc app signature")
+        self.assertIn("ENABLE_HARDENED_RUNTIME=YES", archive)
         self.assertIn('CODE_SIGN_IDENTITY="-"', archive)
-        self.assertNotIn("MACOS_CERTIFICATE", archive)
-        self.assertNotIn("Developer ID Application", archive)
+        self.assertNotIn("DEVELOPMENT_TEAM", archive)
+        self.assertIn("codesign --force --deep --sign - --options runtime", stage)
+        self.assertIn("codesign --verify --deep --strict", stage)
+        self.assertIn('[[ "$team_identifier" != "not set" ]]' , stage)
+        self.assertNotIn("xcodebuild -exportArchive", stage)
 
-    def test_app_keychain_is_destroyed_before_validation_or_other_tools(self):
-        signing = step("Export and seal app with short-lived Developer ID authority")
-        self.assertIn("xcodebuild -exportArchive", signing)
-        self.assertNotIn("fetch-sherpa", signing)
-        self.assertNotIn("fetch-llama", signing)
-        final_sign = signing.rindex("build/export/LokalBot.app")
-        cleanup = signing.rindex("cleanup_signing_authority")
-        self.assertGreater(cleanup, final_sign)
-        verify = WORKFLOW.index("      - name: Verify exported signatures and secure timestamps")
-        self.assertGreater(verify, WORKFLOW.index(signing) + cleanup)
+    def test_only_sparkle_private_key_is_required_for_macos_release(self):
+        secrets = step("Validate Sparkle signing secret")
+        self.assertIn("SPARKLE_PRIVATE_KEY", secrets)
+        for forbidden in ("MACOS_CERTIFICATE", "NOTARY_APPLE_ID", "NOTARY_APPLE_PWD", "KEYCHAIN_PWD"):
+            self.assertNotIn(forbidden, WORKFLOW)
 
-    def test_dmg_keychain_is_destroyed_before_notarization(self):
-        signing = step("Sign, notarize + staple the DMG")
-        signature = signing.index("--timestamp build/LokalBot.dmg")
-        cleanup = signing.rindex("cleanup_signing_authority")
-        verification = signing.index("codesign --verify")
-        notarization = signing.index("notarytool submit")
-        self.assertLess(signature, cleanup)
-        self.assertLess(cleanup, verification)
-        self.assertLess(cleanup, notarization)
+    def test_release_has_no_developer_id_or_notarization_steps(self):
+        for forbidden in ("Developer ID Application", "notarytool", "stapler", "--timestamp"):
+            self.assertNotIn(forbidden, WORKFLOW)
+        self.assertIn("hdiutil verify build/LokalBot.dmg", step("Verify ad hoc app and DMG"))
 
-    def test_signing_keychains_are_searchable_while_codesign_runs(self):
-        for name, signature in (
-            ("Export and seal app with short-lived Developer ID authority", "xcodebuild -exportArchive"),
-            ("Sign, notarize + staple the DMG", "--timestamp build/LokalBot.dmg"),
-        ):
-            signing = step(name)
-            searchable = signing.index('security list-keychains -d user -s "$keychain" login.keychain-db')
-            self.assertLess(signing.index("security set-key-partition-list"), searchable, name)
-            self.assertLess(searchable, signing.index(signature), name)
-            self.assertIn("security list-keychains -d user -s login.keychain-db",
-                          signing[signing.index("cleanup_signing_authority() {"):], name)
+    def test_sparkle_signature_and_appcast_are_generated_after_packaging(self):
+        packaged = WORKFLOW.index("Build styled DMG")
+        verify = WORKFLOW.index("Verify ad hoc app and DMG")
+        fetch = WORKFLOW.index("Fetch Sparkle sign_update")
+        appcast = WORKFLOW.index("Sparkle-sign + generate appcast")
+        publish = WORKFLOW.index("Publish GitHub Release")
+        self.assertLess(packaged, verify)
+        self.assertLess(verify, fetch)
+        self.assertLess(fetch, appcast)
+        self.assertLess(appcast, publish)
+        self.assertIn("--ed-key-file \"$key_file\"", step("Sparkle-sign + generate appcast"))
 
 
 if __name__ == "__main__":
