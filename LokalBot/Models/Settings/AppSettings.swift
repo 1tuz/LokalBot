@@ -162,6 +162,11 @@ struct AppSettings: Codable, Equatable {
 
     var transcriptionModel: TranscriptionModelChoice = TranscriptionModelChoice.recommended
     var speechRuntimeModelID: String = ""
+
+    static func hasSpeechRuntimeModelSelection(_ id: String) -> Bool {
+        !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var graniteSpeechModel = GraniteSpeechModelConfiguration.defaultModel
     var funASRNanoModelDirectory: String = ""
     var remoteTranscriptionBaseURL: String = ""
@@ -192,7 +197,9 @@ struct AppSettings: Codable, Equatable {
     var transcriptionModelDisplayName: String {
         switch transcriptionModel {
         case .graniteSpeech: graniteSpeechModel.displayName
-        case .speechRuntime: "Speech Runtime — \(speechRuntimeModelID)"
+        case .speechRuntime:
+            Self.hasSpeechRuntimeModelSelection(speechRuntimeModelID)
+                ? "Speech Runtime — \(speechRuntimeModelID)" : "Speech Runtime"
         case .remoteServer: remoteTranscription.displayName
         default: transcriptionModel.displayName
         }

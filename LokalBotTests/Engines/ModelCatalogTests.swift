@@ -177,7 +177,7 @@ final class ModelCatalogTests: XCTestCase {
 
     func testPresetModelSummaryNamesEveryRoleModel() {
         XCTAssertEqual(ModelStackPreset.recommended.modelSummary,
-                       "Transcribe: Speech Runtime — Parakeet Ultra, Think: Qwen3.5 4B (LokalBot v4), Autocomplete: Gemma 4 E2B (LokalBot v4)")
+                       "Transcribe: Speech Runtime, Think: Qwen3.5 4B (LokalBot v4), Autocomplete: Gemma 4 E2B (LokalBot v4)")
         XCTAssertEqual(ModelStackPreset.lightweight.modelSummary,
                        "Transcribe: Qwen3-ASR 0.6B (LokalBot v1), Think: Qwen3.5 0.8B, Autocomplete: LFM2.5 1.2B Instruct")
     }

@@ -14,7 +14,7 @@ final class ModelsPagePresentationTests: XCTestCase {
     }
 
     func testEachRoleSaysItsJobItsModelWhereItRunsAndItsSize() throws {
-        let page = presentation()
+        let page = presentation { $0.transcriptionModel = .qwenASR17BLokalBotV3 }
 
         XCTAssertEqual(page.rows.map(\.role), [.transcribe, .think, .autocomplete])
         let think = try XCTUnwrap(page.row(.think))
@@ -28,7 +28,7 @@ final class ModelsPagePresentationTests: XCTestCase {
 
         let transcribe = try XCTUnwrap(page.row(.transcribe))
         let estimate = try XCTUnwrap(ModelSettingsPresentation.estimatedTranscriptionBytes(
-            AppSettings().transcriptionModel, granite: AppSettings().graniteSpeechModel))
+            .qwenASR17BLokalBotV3, granite: AppSettings().graniteSpeechModel))
         XCTAssertTrue(transcribe.sizeIsEstimate)
         XCTAssertEqual(text(transcribe.placeText), "On this Mac · about \(SettingsStatus.size(estimate))")
         XCTAssertEqual(transcribe.job, "Turns meeting audio and dictation into text")
@@ -50,6 +50,19 @@ final class ModelsPagePresentationTests: XCTestCase {
             { $0.transcriptionModel = .appleSpeech },
             statuses: [.transcribe: .unavailable])
         XCTAssertEqual(unavailable.row(.transcribe)?.chip, .notSetUp)
+    }
+
+    func testSpeechRuntimeRowHasNoDownloadSizeAndNeedsSetupUntilReady() throws {
+        let waiting = presentation()
+        let row = try XCTUnwrap(waiting.row(.transcribe))
+        XCTAssertEqual(row.name, "Speech Runtime")
+        XCTAssertNil(row.bytes)
+        XCTAssertEqual(row.place, .thisMac)
+        XCTAssertEqual(text(row.placeText), "On this Mac")
+        XCTAssertEqual(row.chip, .notSetUp)
+
+        let ready = presentation(statuses: [.transcribe: .ready])
+        XCTAssertEqual(ready.row(.transcribe)?.chip, .ready)
     }
 
     func testRowSizesMatchTheDownloadPlan() {
@@ -171,6 +184,10 @@ final class ModelsPagePresentationTests: XCTestCase {
             let sum = rows.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
             XCTAssertEqual(ModelsPagePresentation.bytes(of: preset, settings: AppSettings()), sum, preset.rawValue)
         }
+        let think = try XCTUnwrap(ModelCatalog.entry(id: ModelStackPreset.recommended.mainModelID)?.sizeBytes)
+        let autocomplete = try XCTUnwrap(
+            ModelCatalog.entry(id: ModelStackPreset.recommended.autocompleteModelID)?.sizeBytes)
+        XCTAssertEqual(ModelsPagePresentation.bytes(of: .recommended, settings: AppSettings()), think + autocomplete)
     }
 
     func testThePagesMoreRowsOpenKeepTheirSavedNames() {

@@ -201,7 +201,13 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertNil(OnboardingStep.download.next)
     }
 
-    private func plan(_ statuses: [ModelRole: ModelRoleStatus] = [:], settings: AppSettings = AppSettings(),
+    nonisolated private static func downloadableSettings() -> AppSettings {
+        var settings = AppSettings()
+        settings.transcriptionModel = .qwenASR17BLokalBotV3
+        return settings
+    }
+
+    private func plan(_ statuses: [ModelRole: ModelRoleStatus] = [:], settings: AppSettings = downloadableSettings(),
                       autocomplete: Bool = false, started: Bool = false, readyBefore: Set<ModelRole> = [],
                       available: Int64? = 200_000_000_000) -> OnboardingDownloadPlan {
         OnboardingDownloadPlan(settings: settings, statuses: statuses, includeAutocomplete: autocomplete,
@@ -337,6 +343,35 @@ final class OnboardingFlowTests: XCTestCase {
         let ready = plan([.transcribe: .ready, .think: .ready], settings: settings)
         XCTAssertTrue(ready.allReady)
         XCTAssertEqual(ready.models.first { $0.role == .transcribe }?.state, .ready)
+    }
+
+    func testSpeechRuntimeTranscriptionDownloadsNothingAndNeedsSetup() throws {
+        let settings = AppSettings()
+        let waiting = plan(settings: settings)
+        let transcribe = try XCTUnwrap(waiting.models.first { $0.role == .transcribe })
+        XCTAssertEqual(transcribe.name, "Speech Runtime")
+        XCTAssertFalse(transcribe.downloads)
+        XCTAssertNil(transcribe.bytes)
+        XCTAssertEqual(transcribe.state, .needsSetup)
+        XCTAssertEqual(waiting.selected, [.transcribe, .think])
+        XCTAssertEqual(waiting.remainingBytes, bytes(.think, in: waiting))
+        XCTAssertEqual(waiting.totalBytes, bytes(.think, in: waiting))
+        XCTAssertTrue(plan(settings: settings, available: 6_000_000_000).fitsOnDisk)
+
+        var chosen = settings
+        chosen.speechRuntimeModelID = "parakeet-ultra"
+        XCTAssertEqual(plan(settings: chosen).models.first { $0.role == .transcribe }?.name,
+                       "Speech Runtime — parakeet-ultra")
+
+        let offline = plan([.transcribe: .needsAttention("Speech Runtime is not running."), .think: .ready],
+                           settings: settings)
+        XCTAssertEqual(offline.models.first { $0.role == .transcribe }?.state, .needsSetup)
+        XCTAssertEqual(offline.phase, .finished)
+        XCTAssertFalse(offline.allReady)
+
+        let ready = plan([.transcribe: .ready, .think: .ready], settings: settings)
+        XCTAssertEqual(ready.phase, .finished)
+        XCTAssertTrue(ready.allReady)
     }
 
     func testSmallMemoryMacDefaultsToLightweightPresetAndFreshInstall() {
