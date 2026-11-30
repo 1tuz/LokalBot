@@ -50,10 +50,11 @@ published. The operational contract and current transcription selections are in
   `d0c7af34`, and selects the Speech Runtime model ID from its live catalog. The later fork update
   fixes from `codex/sparkle-fork-updates` were merged without replacing catalog-based selection;
   that source pull request remains open.
-- Passed `Scripts/tests/test_generate_appcast.py` (6), `test_release_installer.py` (11),
-  `test_release_signing_boundary.py` (4), `test_ci_preflight.py` (43), and `git diff --cached
-  --check` on the merge candidate. The Sparkle headless upgrade itself is configured for hosted CI
-  and has not been run locally.
+- Passed on source merge commit `746a193e`: `Scripts/tests/test_generate_appcast.py` (6),
+  `test_release_installer.py` (11),
+  `test_release_signing_boundary.py` (4), `test_ci_preflight.py` (43), and
+  `git diff HEAD^ --check`. The Sparkle headless upgrade itself is configured for hosted CI and
+  has not been run locally.
 - A focused `xcodebuild test` attempt with `SpeechRuntimeEngineTests`, `ModelSettingsTests`,
   `ModelCatalogTests`, `UkrainianTranscriptionTests`, and
   `ProcessingPipelineAutomationGateTests` is still required. The existing local Rust 1.99.1
