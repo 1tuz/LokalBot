@@ -52,7 +52,7 @@ enum TranscriptionModelChoice: String, Codable, CaseIterable, Identifiable {
     case gigaamRussian = "gigaam-russian"
     case cohere = "cohere-transcribe"
     case appleSpeech = "apple-speech"
-    case speechRuntime = "speech-runtime-parakeet-ultra"
+    case speechRuntime = "speech-runtime"
     case remoteServer = "remote-server"
     var id: String { rawValue }
     static let recommended: Self = .speechRuntime
@@ -80,7 +80,7 @@ enum TranscriptionModelChoice: String, Codable, CaseIterable, Identifiable {
         case .senseVoice: "SenseVoice (Chinese/Japanese/Korean)"
         case .gigaamRussian: "GigaAM (Russian)"
         case .appleSpeech: "Apple Speech"
-        case .speechRuntime: "Speech Runtime — Parakeet Ultra"
+        case .speechRuntime: "Speech Runtime"
         case .remoteServer: "Transcription server"
         }
     }
@@ -89,7 +89,9 @@ enum TranscriptionModelChoice: String, Codable, CaseIterable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
-        if Self.removedGraniteTurbo.contains(raw) {
+        if raw == "speech-runtime-parakeet-ultra" {
+            self = .speechRuntime
+        } else if Self.removedGraniteTurbo.contains(raw) {
             self = .parakeetV2
         } else if let choice = Self(rawValue: raw)
             ?? Self.allCases.first(where: { $0.displayName == raw }) {
@@ -132,7 +134,7 @@ enum TranscriptionModelChoice: String, Codable, CaseIterable, Identifiable {
         case .senseVoice: "Chinese · Japanese · Korean · Cantonese · English (ONNX, downloaded on first use)"
         case .gigaamRussian: "Russian — high accuracy (ONNX, downloaded on first use)"
         case .appleSpeech: "Built into macOS 26+ · on-device SpeechAnalyzer, word timestamps, and vocabulary hints"
-        case .speechRuntime: "Parakeet Ultra via local Speech Runtime · shared by compatible apps"
+        case .speechRuntime: "Choose a batch-capable model from the connected local Speech Runtime catalog"
         case .remoteServer: "OpenAI-style speech-to-text on a server you choose: OpenAI, Groq, OpenRouter, or whisper.cpp on another device. Sends audio to that server."
         }
     }

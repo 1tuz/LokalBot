@@ -43,7 +43,7 @@ extension TranscriptionModelChoice {
     func languageSelectionMessage(for language: TranscriptionLanguage) -> String? {
         if self == .speechRuntime {
             return language == .auto ? nil :
-                "Speech Runtime's Parakeet Ultra uses automatic language detection. The selected language is not applied by this runtime model."
+                "Speech Runtime models use automatic language detection. The selected language is not applied by this runtime model."
         }
         if self == .appleSpeech {
             if language == .auto {

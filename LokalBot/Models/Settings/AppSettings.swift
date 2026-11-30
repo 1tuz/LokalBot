@@ -161,6 +161,7 @@ struct AppSettings: Codable, Equatable {
     var textSize: AppTextSize = .standard
 
     var transcriptionModel: TranscriptionModelChoice = TranscriptionModelChoice.recommended
+    var speechRuntimeModelID: String = ""
     var graniteSpeechModel = GraniteSpeechModelConfiguration.defaultModel
     var funASRNanoModelDirectory: String = ""
     var remoteTranscriptionBaseURL: String = ""
@@ -191,6 +192,7 @@ struct AppSettings: Codable, Equatable {
     var transcriptionModelDisplayName: String {
         switch transcriptionModel {
         case .graniteSpeech: graniteSpeechModel.displayName
+        case .speechRuntime: "Speech Runtime — \(speechRuntimeModelID)"
         case .remoteServer: remoteTranscription.displayName
         default: transcriptionModel.displayName
         }
@@ -249,6 +251,7 @@ struct AppSettings: Codable, Equatable {
         }
         if choice == .funASRNano { return FunASRNanoEngine(directory: funASRNanoModelDirectory) }
         if choice == .appleSpeech { return AppleSpeechEngine.configured(language: transcriptionLanguage.code) }
+        if choice == .speechRuntime { return SpeechRuntimeEngine(modelID: speechRuntimeModelID) }
         return choice.engine
     }
 
@@ -703,6 +706,7 @@ struct AppSettings: Codable, Equatable {
         case appLanguage
         case textSize
         case transcriptionModel
+        case speechRuntimeModelID
         case funASRNanoModelDirectory
         case remoteTranscriptionBaseURL
         case remoteTranscriptionModel
@@ -938,6 +942,7 @@ struct AppSettings: Codable, Equatable {
         try c.encode(appLanguage, forKey: .appLanguage)
         try c.encode(textSize, forKey: .textSize)
         try c.encode(transcriptionModel, forKey: .transcriptionModel)
+        try c.encode(speechRuntimeModelID, forKey: .speechRuntimeModelID)
         try c.encode(funASRNanoModelDirectory, forKey: .funASRNanoModelDirectory)
         try c.encode(remoteTranscriptionBaseURL, forKey: .remoteTranscriptionBaseURL)
         try c.encode(remoteTranscriptionModel, forKey: .remoteTranscriptionModel)
@@ -1151,6 +1156,13 @@ struct AppSettings: Codable, Equatable {
         appLanguage = decode(.appLanguage, defaults.appLanguage)
         textSize = decode(.textSize, defaults.textSize)
         transcriptionModel = decode(.transcriptionModel, defaults.transcriptionModel)
+        if c.contains(.speechRuntimeModelID) {
+            speechRuntimeModelID = decode(.speechRuntimeModelID, defaults.speechRuntimeModelID)
+        } else if c.contains(.transcriptionModel), transcriptionModel == .speechRuntime {
+            speechRuntimeModelID = SpeechRuntimeEngine.defaultModelID
+        } else {
+            speechRuntimeModelID = defaults.speechRuntimeModelID
+        }
         funASRNanoModelDirectory = decode(.funASRNanoModelDirectory, defaults.funASRNanoModelDirectory)
         remoteTranscriptionBaseURL = decode(.remoteTranscriptionBaseURL, defaults.remoteTranscriptionBaseURL)
         remoteTranscriptionModel = decode(.remoteTranscriptionModel, defaults.remoteTranscriptionModel)

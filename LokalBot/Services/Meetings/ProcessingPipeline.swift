@@ -120,7 +120,12 @@ final class ProcessingPipeline: ObservableObject {
         var think: @MainActor (AppSettings, StorageManager) -> Bool
 
         static let live = AutomationReadiness(
-            transcription: ModelReadinessSnapshot.transcriptionReady,
+            transcription: { settings in
+                if settings.transcriptionModel == .speechRuntime {
+                    return !settings.speechRuntimeModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                return ModelReadinessSnapshot.transcriptionReady(settings)
+            },
             think: ModelReadinessSnapshot.thinkReady)
     }
 

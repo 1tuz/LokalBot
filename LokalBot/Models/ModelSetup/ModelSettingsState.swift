@@ -44,6 +44,7 @@ enum ModelsSettingsSheet: String, Identifiable {
 
 struct ModelSelectionPatch: Equatable {
     var transcription: TranscriptionModelChoice?
+    var speechRuntimeModelID: String?
     var granite: GraniteSpeechModelConfiguration?
     var funASRNanoDirectory: String?
     var remoteTranscriptionBaseURL: String?
@@ -74,6 +75,7 @@ struct ModelSelectionPatch: Equatable {
     func applying(to settings: AppSettings) -> AppSettings {
         var next = settings
         if let transcription { next.transcriptionModel = transcription }
+        if let speechRuntimeModelID { next.speechRuntimeModelID = speechRuntimeModelID }
         if let granite { next.graniteSpeechModel = granite }
         if let funASRNanoDirectory { next.funASRNanoModelDirectory = funASRNanoDirectory }
         if let remoteTranscriptionBaseURL { next.remoteTranscriptionBaseURL = remoteTranscriptionBaseURL }
@@ -100,6 +102,7 @@ struct ModelSelectionPatch: Equatable {
     func inverse(in settings: AppSettings) -> Self {
         Self(
             transcription: transcription.map { _ in settings.transcriptionModel },
+            speechRuntimeModelID: speechRuntimeModelID.map { _ in settings.speechRuntimeModelID },
             granite: granite.map { _ in settings.graniteSpeechModel },
             funASRNanoDirectory: funASRNanoDirectory.map { _ in settings.funASRNanoModelDirectory },
             remoteTranscriptionBaseURL: remoteTranscriptionBaseURL.map { _ in settings.remoteTranscriptionBaseURL },
@@ -132,6 +135,8 @@ struct ModelSelectionPatch: Equatable {
         let target = applying(to: original)
         if transcription == .appleSpeech,
            original.transcriptionLanguage != latest.transcriptionLanguage { return false }
+        if transcription == .speechRuntime,
+           original.speechRuntimeModelID != latest.speechRuntimeModelID { return false }
         if transcription == .graniteSpeech,
            original.graniteSpeechModel != latest.graniteSpeechModel { return false }
         if transcriptionToPrepare == .funASRNano,

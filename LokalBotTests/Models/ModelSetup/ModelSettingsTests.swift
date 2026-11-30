@@ -218,6 +218,34 @@ final class ModelSettingsTests: XCTestCase {
         XCTAssertEqual(preparations, [root.path])
     }
 
+    func testSpeechRuntimeSelectionPersistsTheExplicitCatalogModelID() throws {
+        var settings = AppSettings()
+        settings.transcriptionModel = .speechRuntime
+        settings.speechRuntimeModelID = "gigaam-v4-rnnt"
+
+        let patch = ModelSelectionPatch(transcription: .speechRuntime,
+                                        speechRuntimeModelID: "gigaam-v4-rnnt")
+        let selected = patch.applying(to: AppSettings())
+        let encoded = try JSONEncoder().encode(selected)
+        let restored = try JSONDecoder().decode(AppSettings.self, from: encoded)
+
+        XCTAssertEqual(restored.transcriptionModel, .speechRuntime)
+        XCTAssertEqual(restored.speechRuntimeModelID, "gigaam-v4-rnnt")
+        XCTAssertEqual(patch.inverse(in: selected).speechRuntimeModelID, "gigaam-v4-rnnt")
+    }
+
+    func testLegacyParakeetRuntimeSelectionMigratesToExplicitRuntimeModelSetting() throws {
+        let legacy = Data(#"{"transcriptionModel":"speech-runtime-parakeet-ultra"}"#.utf8)
+
+        let restored = try JSONDecoder().decode(AppSettings.self, from: legacy)
+
+        XCTAssertEqual(restored.transcriptionModel, .speechRuntime)
+        XCTAssertEqual(restored.speechRuntimeModelID, "parakeet-ultra")
+        let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(restored)) as? [String: Any]
+        XCTAssertEqual(saved?["transcriptionModel"] as? String, "speech-runtime")
+        XCTAssertEqual(saved?["speechRuntimeModelID"] as? String, "parakeet-ultra")
+    }
+
     func testFailedUndoOfClearedFunASRDoesNotRestoreAnUnavailableFolder() async {
         var settings = AppSettings()
         settings.transcriptionModel = .funASRNano

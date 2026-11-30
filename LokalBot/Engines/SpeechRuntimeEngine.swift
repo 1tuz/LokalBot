@@ -2,8 +2,35 @@ import AVFoundation
 import Foundation
 
 struct SpeechRuntimeEngine: TranscriptionEngine {
-    static let modelID = "parakeet-ultra"
+    static let defaultModelID = "parakeet-ultra"
     static let shared = SpeechRuntimeEngine()
+
+    struct RuntimeModel: Decodable, Equatable, Identifiable, Sendable {
+        struct Capabilities: Decodable, Equatable, Sendable {
+            let batchTranscription: Bool?
+            let streamingSessions: Bool?
+            let interimResults: Bool?
+            let wordTimestamps: Bool?
+            let diarization: Bool?
+
+            enum CodingKeys: String, CodingKey {
+                case batchTranscription = "batch_transcription"
+                case streamingSessions = "streaming_sessions"
+                case interimResults = "interim_results"
+                case wordTimestamps = "word_timestamps"
+                case diarization
+            }
+        }
+
+        let model: String
+        let loaded: Bool?
+        let loading: Bool?
+        let languages: [String]?
+        let capabilities: Capabilities?
+
+        var id: String { model }
+        var supportsBatchTranscription: Bool { capabilities?.batchTranscription == true }
+    }
 
     enum Priority: String, Sendable {
         case interactive
@@ -44,12 +71,7 @@ struct SpeechRuntimeEngine: TranscriptionEngine {
     }
 
     private struct ModelsResponse: Decodable {
-        let models: [Model]
-
-        struct Model: Decodable {
-            let model: String
-            let loaded: Bool?
-        }
+        let models: [RuntimeModel]
     }
 
     private struct ErrorResponse: Decodable {
@@ -64,22 +86,29 @@ struct SpeechRuntimeEngine: TranscriptionEngine {
     private let tokenURL: URL
     private let session: URLSession
     private let decoder = JSONDecoder()
+    let modelID: String
 
-    var displayName: String { "Speech Runtime — Parakeet Ultra" }
+    var displayName: String { "Speech Runtime — \(modelID)" }
     var supportsStreaming: Bool { false }
-    var checkpointIdentity: String { get throws { "speech-runtime:\(Self.modelID)" } }
+    var checkpointIdentity: String { get throws { "speech-runtime:\(modelID)" } }
 
     init() {
+        self.init(modelID: "")
+    }
+
+    init(modelID: String) {
         self.init(
             baseURL: URL(string: "http://127.0.0.1:8477")!,
             tokenURL: FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support/SpeechRuntime/token"),
-            protocolClasses: nil)
+            protocolClasses: nil,
+            modelID: modelID)
     }
 
-    init(baseURL: URL, tokenURL: URL, protocolClasses: [AnyClass]?) {
+    init(baseURL: URL, tokenURL: URL, protocolClasses: [AnyClass]?, modelID: String = "") {
         self.baseURL = baseURL
         self.tokenURL = tokenURL
+        self.modelID = modelID
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
@@ -88,18 +117,27 @@ struct SpeechRuntimeEngine: TranscriptionEngine {
         session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }
 
+    func catalog() async throws -> [RuntimeModel] {
+        let data = try await request("GET", "/v1/models", timeout: 5)
+        return try decoder.decode(ModelsResponse.self, from: data).models
+    }
+
     func status() async -> Status {
         do {
             _ = try await request("GET", "/health", timeout: 5)
-            let data = try await request("GET", "/v1/models", timeout: 5)
-            let models = try decoder.decode(ModelsResponse.self, from: data).models
-            guard let model = models.first(where: { $0.model == Self.modelID }) else {
+            let models = try await catalog()
+            guard let model = models.first(where: { $0.model == modelID }) else {
                 return Status(connected: true, modelReady: false,
-                              message: "Speech Runtime is connected; Parakeet Ultra is unavailable.")
+                              message: "Speech Runtime is connected; model \(modelID) is unavailable.")
+            }
+            guard model.supportsBatchTranscription else {
+                return Status(connected: true, modelReady: false,
+                              message: "Speech Runtime model \(modelID) does not support batch transcription.")
             }
             let ready = model.loaded == true
             return Status(connected: true, modelReady: ready,
-                          message: ready ? "Parakeet Ultra is ready." : "Speech Runtime is connected; Parakeet Ultra is not loaded.")
+                          message: ready ? "Speech Runtime model \(modelID) is ready."
+                            : "Speech Runtime model \(modelID) is not loaded.")
         } catch {
             return Status(connected: false, modelReady: false, message: error.localizedDescription)
         }
@@ -108,14 +146,16 @@ struct SpeechRuntimeEngine: TranscriptionEngine {
     func prepare(progress: ModelPreparationProgressHandler? = nil) async throws {
         reportProgress(.init(fractionCompleted: nil, status: "Checking Speech Runtime…"), to: progress)
         try Task.checkCancellation()
-        let modelsData = try await request("GET", "/v1/models", timeout: 10)
-        let models = try decoder.decode(ModelsResponse.self, from: modelsData).models
-        guard let model = models.first(where: { $0.model == Self.modelID }) else {
-            throw SpeechRuntimeError.modelUnavailable
+        let models = try await catalog()
+        guard let model = models.first(where: { $0.model == modelID }) else {
+            throw SpeechRuntimeError.modelUnavailable(modelID)
+        }
+        guard model.supportsBatchTranscription else {
+            throw SpeechRuntimeError.unsupportedOperation(modelID)
         }
         if model.loaded != true {
-            reportProgress(.init(fractionCompleted: nil, status: "Loading Parakeet Ultra…"), to: progress)
-            let body = try JSONSerialization.data(withJSONObject: ["model": Self.modelID])
+            reportProgress(.init(fractionCompleted: nil, status: "Loading \(modelID)…"), to: progress)
+            let body = try JSONSerialization.data(withJSONObject: ["model": modelID])
             _ = try await request("POST", "/v1/models/load", body: body,
                                   contentType: "application/json", timeout: 180)
         }
@@ -157,7 +197,7 @@ struct SpeechRuntimeEngine: TranscriptionEngine {
             defer { try? FileManager.default.removeItem(at: wavURL) }
             var components = URLComponents(url: baseURL.appendingPathComponent("v1/audio/transcriptions"),
                                            resolvingAgainstBaseURL: false)!
-            components.queryItems = Self.queryItems(priority: priority)
+            components.queryItems = Self.queryItems(modelID: modelID, priority: priority)
             let data = try await request("POST", "/v1/audio/transcriptions",
                                          contentType: "audio/wav", timeout: 600,
                                          url: components.url, uploadFile: wavURL)
@@ -175,7 +215,7 @@ struct SpeechRuntimeEngine: TranscriptionEngine {
             segments += Self.segments(text: cleanedText, tokens: response.tokens ?? [], duration: duration,
                                       offset: chunk.start)
         }
-        return Transcript(segments: segments, engine: "parakeet-ultra (Speech Runtime)")
+        return Transcript(segments: segments, engine: "\(modelID) (Speech Runtime)")
     }
 
     static func segments(text: String, tokens: [RuntimeToken], duration: TimeInterval,
@@ -198,8 +238,8 @@ struct SpeechRuntimeEngine: TranscriptionEngine {
         return chunks
     }
 
-    static func queryItems(priority: Priority) -> [URLQueryItem] {
-        [URLQueryItem(name: "model", value: Self.modelID),
+    static func queryItems(modelID: String, priority: Priority) -> [URLQueryItem] {
+        [URLQueryItem(name: "model", value: modelID),
          URLQueryItem(name: "priority", value: priority.rawValue)]
     }
 
@@ -305,7 +345,8 @@ private enum SpeechRuntimeError: LocalizedError {
     case unavailable(String)
     case invalidResponse
     case server(String)
-    case modelUnavailable
+    case modelUnavailable(String)
+    case unsupportedOperation(String)
     case emptyAudio
     case audioTooLarge
 
@@ -315,7 +356,8 @@ private enum SpeechRuntimeError: LocalizedError {
         case .unavailable(let reason): "Cannot reach Speech Runtime at 127.0.0.1:8477: \(reason)"
         case .invalidResponse: "Speech Runtime returned an invalid HTTP response."
         case .server(let message): "Speech Runtime: \(message)"
-        case .modelUnavailable: "Speech Runtime does not provide Parakeet Ultra."
+        case .modelUnavailable(let model): "Speech Runtime does not provide model \(model)."
+        case .unsupportedOperation(let model): "Speech Runtime model \(model) does not support batch transcription."
         case .emptyAudio: "Audio file is empty."
         case .audioTooLarge: "Audio exceeds the WAV size limit supported by Speech Runtime."
         }

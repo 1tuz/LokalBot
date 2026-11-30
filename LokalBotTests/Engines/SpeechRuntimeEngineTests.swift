@@ -17,7 +17,8 @@ final class SpeechRuntimeEngineTests: XCTestCase {
         engine = SpeechRuntimeEngine(
             baseURL: URL(string: "http://speech-runtime.test:8477")!,
             tokenURL: tokenURL,
-            protocolClasses: [SpeechRuntimeStubURLProtocol.self])
+            protocolClasses: [SpeechRuntimeStubURLProtocol.self],
+            modelID: "parakeet-ultra")
         SpeechRuntimeStubURLProtocol.reset()
     }
 
@@ -61,11 +62,73 @@ final class SpeechRuntimeEngineTests: XCTestCase {
     }
 
     func testPriorityQueryUsesRuntimePriorityAndNoUnsupportedLanguageHint() {
-        let query = SpeechRuntimeEngine.queryItems(priority: .interactive)
+        let query = SpeechRuntimeEngine.queryItems(modelID: "gigaam-v4-rnnt", priority: .interactive)
 
-        XCTAssertEqual(query.first(where: { $0.name == "model" })?.value, "parakeet-ultra")
+        XCTAssertEqual(query.first(where: { $0.name == "model" })?.value, "gigaam-v4-rnnt")
         XCTAssertEqual(query.first(where: { $0.name == "priority" })?.value, "interactive")
         XCTAssertNil(query.first(where: { $0.name == "language" }))
+    }
+
+    func testAppSettingsBuildsTheRuntimeEngineForItsSelectedCatalogModel() throws {
+        var settings = AppSettings()
+        settings.transcriptionModel = .speechRuntime
+        settings.speechRuntimeModelID = "gigaam-v4-rnnt"
+
+        let engine = try XCTUnwrap(settings.transcriptionEngine() as? SpeechRuntimeEngine)
+
+        XCTAssertEqual(try engine.checkpointIdentity, "speech-runtime:gigaam-v4-rnnt")
+        XCTAssertEqual(engine.displayName, "Speech Runtime — gigaam-v4-rnnt")
+    }
+
+    func testPrepareLoadsSelectedRuntimeModelFromCatalog() async throws {
+        engine = SpeechRuntimeEngine(
+            baseURL: URL(string: "http://speech-runtime.test:8477")!,
+            tokenURL: tokenURL,
+            protocolClasses: [SpeechRuntimeStubURLProtocol.self],
+            modelID: "gigaam-v4-rnnt")
+        SpeechRuntimeStubURLProtocol.handler = { request in
+            if request.url?.path == "/v1/models" {
+                return .json(["models": [[
+                    "model": "gigaam-v4-rnnt", "path": "/models/gigaam.gguf", "backend": "ane",
+                    "languages": ["ru", "en"], "loaded": false, "loading": false,
+                    "capabilities": ["batch_transcription": true, "streaming_sessions": true,
+                                     "interim_results": false, "word_timestamps": false,
+                                     "diarization": false],
+                ]]])
+            }
+            if request.url?.path == "/v1/models/load" {
+                return .json(["model": "gigaam-v4-rnnt", "result": ["loaded": "gigaam-v4-rnnt"]])
+            }
+            return .error(404, "unexpected path")
+        }
+
+        try await engine.prepare()
+
+        let load = try XCTUnwrap(SpeechRuntimeStubURLProtocol.requests.first { $0.url.path == "/v1/models/load" })
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: load.body) as? [String: String],
+                       ["model": "gigaam-v4-rnnt"])
+    }
+
+    func testPrepareRejectsCatalogModelWithoutBatchTranscriptionCapability() async throws {
+        engine = SpeechRuntimeEngine(
+            baseURL: URL(string: "http://speech-runtime.test:8477")!,
+            tokenURL: tokenURL,
+            protocolClasses: [SpeechRuntimeStubURLProtocol.self],
+            modelID: "turn-only")
+        SpeechRuntimeStubURLProtocol.handler = { request in
+            request.url?.path == "/v1/models"
+                ? .json(["models": [["model": "turn-only", "loaded": false,
+                                     "capabilities": ["batch_transcription": false]]]])
+                : .error(404, "model must not load")
+        }
+
+        do {
+            try await engine.prepare()
+            XCTFail("Expected unsupported-operation error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("batch transcription"))
+        }
+        XCTAssertFalse(SpeechRuntimeStubURLProtocol.requests.contains { $0.url.path == "/v1/models/load" })
     }
 
     func testTranscriptionAuthenticatesSendsInteractive16kMonoWAVAndPostprocesses() async throws {
@@ -125,10 +188,39 @@ final class SpeechRuntimeEngineTests: XCTestCase {
         XCTAssertEqual(query?.first(where: { $0.name == "priority" })?.value, "batch")
     }
 
+    func testTranscriptionQueryUsesConfiguredRuntimeModelID() async throws {
+        engine = SpeechRuntimeEngine(
+            baseURL: URL(string: "http://speech-runtime.test:8477")!,
+            tokenURL: tokenURL,
+            protocolClasses: [SpeechRuntimeStubURLProtocol.self],
+            modelID: "gigaam-v4-rnnt")
+        SpeechRuntimeStubURLProtocol.handler = { request in
+            request.url?.path == "/v1/audio/transcriptions"
+                ? .json(["text": "recognized", "audio_ms": 1_000])
+                : .json(["text": "recognized"])
+        }
+        let source = try makeWAV(sampleRate: 16_000, channels: 1, seconds: 1)
+
+        _ = try await engine.transcribe(audio: source, language: nil)
+
+        let request = try XCTUnwrap(SpeechRuntimeStubURLProtocol.requests.first {
+            $0.url.path == "/v1/audio/transcriptions"
+        })
+        XCTAssertEqual(URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?
+            .first(where: { $0.name == "model" })?.value, "gigaam-v4-rnnt")
+    }
+
     func testPrepareLoadsModelOnlyWhenRuntimeReportsItUnloaded() async throws {
         SpeechRuntimeStubURLProtocol.handler = { request in
             if request.url?.path == "/v1/models" {
-                return .json(["models": [["model": "parakeet-ultra", "loaded": false]]])
+                return .json(["models": [["model": "parakeet-ultra", "loaded": false, "loading": false,
+                                           "path": "/models/parakeet.gguf", "backend": "ane",
+                                           "languages": ["en", "ru"],
+                                           "capabilities": ["batch_transcription": true,
+                                                            "streaming_sessions": true,
+                                                            "interim_results": false,
+                                                            "word_timestamps": false,
+                                                            "diarization": false]]]])
             }
             if request.url?.path == "/v1/models/load" {
                 return .json(["model": "parakeet-ultra", "result": ["loaded": "parakeet-ultra"]])
@@ -149,7 +241,14 @@ final class SpeechRuntimeEngineTests: XCTestCase {
     func testPrepareDoesNotLoadModelAlreadySharedByAnotherClient() async throws {
         SpeechRuntimeStubURLProtocol.handler = { request in
             request.url?.path == "/v1/models"
-                ? .json(["models": [["model": "parakeet-ultra", "loaded": true]]])
+                ? .json(["models": [["model": "parakeet-ultra", "loaded": true, "loading": false,
+                                     "path": "/models/parakeet.gguf", "backend": "ane",
+                                     "languages": ["en", "ru"],
+                                     "capabilities": ["batch_transcription": true,
+                                                      "streaming_sessions": true,
+                                                      "interim_results": false,
+                                                      "word_timestamps": false,
+                                                      "diarization": false]]]])
                 : .error(404, "unexpected path")
         }
 

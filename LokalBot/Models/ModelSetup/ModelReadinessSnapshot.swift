@@ -33,7 +33,7 @@ struct ModelReadinessSnapshot: Equatable, Sendable {
                 remoteTranscriptionReady: settings.remoteTranscription.isReady,
                 appleSpeechAssetInstalled: appleSpeechAssetInstalled)
             if settings.transcriptionModel == .speechRuntime {
-                let runtimeStatus = await SpeechRuntimeEngine.shared.status()
+                let runtimeStatus = await SpeechRuntimeEngine(modelID: settings.speechRuntimeModelID).status()
                 if runtimeStatus.modelReady {
                     downloadedTranscriptionIDs.insert(TranscriptionModelChoice.speechRuntime.id)
                 } else {
@@ -142,6 +142,8 @@ struct ModelReadinessSnapshot: Equatable, Sendable {
     static func processingReadinessChanged(from old: AppSettings,
                                            to new: AppSettings) -> Bool {
         old.transcriptionModel != new.transcriptionModel
+            || (new.transcriptionModel == .speechRuntime
+                && old.speechRuntimeModelID != new.speechRuntimeModelID)
             || (new.transcriptionModel == .appleSpeech && old.transcriptionLanguage != new.transcriptionLanguage)
             || old.graniteSpeechModel != new.graniteSpeechModel
             || old.funASRNanoModelDirectory != new.funASRNanoModelDirectory

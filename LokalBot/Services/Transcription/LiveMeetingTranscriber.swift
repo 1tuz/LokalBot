@@ -292,7 +292,7 @@ final class LiveMeetingTranscriber: ObservableObject {
         }
         self.transcribe = transcribe ?? { url, config in
             if config.transcriptionModel == .speechRuntime {
-                return try await SpeechRuntimeEngine.shared.transcribe(
+                return try await SpeechRuntimeEngine(modelID: config.speechRuntimeModelID).transcribe(
                     audio: url,
                     language: config.transcriptionLanguage.code,
                     prompt: config.transcriptionPrompt,
