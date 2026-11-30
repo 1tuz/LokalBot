@@ -435,7 +435,7 @@ final class ModelRoles: ObservableObject {
             throw ModelDownloadManager.PreparationError.failed(error)
         }
         if choice == .speechRuntime {
-            let status = await settings.transcriptionEngine(for: choice) as? SpeechRuntimeEngine
+            let status = configuration.transcriptionEngine(for: choice) as? SpeechRuntimeEngine
             guard let status, await status.status().modelReady else {
                 throw ModelDownloadManager.PreparationError.failed(
                     "The selected Speech Runtime model is unavailable or not loaded.")
