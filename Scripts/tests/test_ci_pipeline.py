@@ -660,7 +660,8 @@ class ReleaseBundleAndRegistryTests(unittest.TestCase):
     def test_release_calls_the_job_for_every_stable_tag(self):
         release = (ROOT / '.github/workflows/release.yml').read_text()
         call = release.split('\n  mcp-registry:\n', 1)[1].split('\n\n', 1)[0]
-        self.assertIn("if: github.repository == 'stevyhacker/LokalBot' && github.event_name == 'push' && !contains(github.ref_name, '-')", call)
+        self.assertIn("if: github.event_name == 'push' && !contains(github.ref_name, '-')", call)
+        self.assertNotIn("github.repository", call)
         self.assertIn('needs: release', call)
         self.assertIn('uses: ./.github/workflows/mcp-registry.yml', call)
         self.assertIn('tag: ${{ github.ref_name }}', call)
