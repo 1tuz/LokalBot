@@ -446,11 +446,11 @@ private final class SpeechRuntimeStubURLProtocol: URLProtocol, @unchecked Sendab
         state.stoppedExpectation = nil
     }
 
-    override class func canInit(with request: URLRequest) -> Bool {
+    override static func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "speech-runtime.test"
     }
 
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         let body = Self.readBody(from: request)
