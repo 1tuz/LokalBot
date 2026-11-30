@@ -422,6 +422,15 @@ short-lived app artifact for the exact validated candidate but does not publish.
 A tag push is the publication action. Do not push a release tag until the
 update is verified between two builds and the candidate is reviewed.
 
+For an integration build that must not publish a release, push a tag matching
+`v<current-version>-speech-rc.<number>` (for example
+`v0.14.2-speech-rc.1`). This calls the existing **Build** workflow for the
+macOS compile, unit tests and build artifacts. The production Release, Linux
+and Windows, and Android publication paths are skipped for these tags. It does
+not create a GitHub Release, sign a Sparkle update, or establish trusted release
+provenance; it is CI validation only. Stable tags and other release tags retain
+the normal release gates and publishing behavior.
+
 Jobs beside it build, sign and attach the Linux and Windows archives and feeds
 ([Linux and Windows](Docs/releasing/linux-and-windows.md)) and the Android APK
 ([Android](Docs/releasing/android.md)). Android, Google Play, and App Store

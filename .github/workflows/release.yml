@@ -79,8 +79,17 @@ defaults:
     shell: bash # enable -e -o pipefail, including outer evidence/log pipelines
 
 jobs:
+  speech-rc-build:
+    name: Speech integration build and tests
+    if: github.event_name == 'push' && contains(github.ref_name, '-speech-rc.')
+    uses: ./.github/workflows/build.yml
+    with:
+      cache_mode: warm
+    permissions:
+      contents: read
+
   release:
-    if: github.event_name == 'push' || github.ref == 'refs/heads/master'
+    if: (github.event_name == 'push' && !contains(github.ref_name, '-speech-rc.')) || github.ref == 'refs/heads/master'
     name: Prepare or publish exact candidate
     runs-on: macos-26
     # A cache miss includes a full llama.cpp source build before archive,
@@ -358,7 +367,7 @@ jobs:
   # same tag, without any secret.
   linux-windows:
     name: Linux and Windows archives
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !contains(github.ref_name, '-speech-rc.')
     uses: ./.github/workflows/linux-windows-release.yml
     with:
       tag: ${{ github.ref_name }}
@@ -369,7 +378,7 @@ jobs:
   # runs, from the same tag, without any secret.
   android:
     name: Android app
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !contains(github.ref_name, '-speech-rc.')
     uses: ./.github/workflows/companion-android.yml
     with:
       tag: ${{ github.ref_name }}

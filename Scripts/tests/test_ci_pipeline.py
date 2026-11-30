@@ -89,6 +89,18 @@ class PublicationGateTests(unittest.TestCase):
         self.assertIn('needs: changes', job)
         self.assertIn("if: needs.changes.outputs.relevant == 'true'", job)
 
+    def test_speech_rc_tags_only_run_the_reusable_build_and_test_workflow(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        self.assertIn("if: github.event_name == 'push' && contains(github.ref_name, '-speech-rc.')\n"
+                      "    uses: ./.github/workflows/build.yml", workflow)
+        self.assertIn("if: (github.event_name == 'push' && !contains(github.ref_name, '-speech-rc.')) "
+                      "|| github.ref == 'refs/heads/master'", workflow)
+        for job in ['linux-windows', 'android']:
+            section = re.search(rf'^  {job}:\n(.*?)(?=^  [a-z0-9_-]+:|\Z)', workflow,
+                                re.MULTILINE | re.DOTALL).group(1)
+            self.assertIn("if: github.event_name == 'push' && !contains(github.ref_name, '-speech-rc.')", section)
+        self.assertEqual(set(release.GATES), {'build.yml', 'ci-helpers.yml', 'lint.yml', 'ui-tests.yml'})
+
     def test_new_failed_run_or_attempt_overrides_old_success(self):
         for newer in [dict(self.run, id=2, run_number=8, conclusion='failure'),
                       dict(self.run, run_attempt=2, conclusion='failure')]:
