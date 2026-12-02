@@ -189,8 +189,8 @@ targetTemplates:
         CFBundleDisplayName: LokalBot
         CFBundleDevelopmentRegion: en
         CFBundleIconFile: AppIcon
-        CFBundleShortVersionString: "0.14.0"
-        CFBundleVersion: "70"
+        CFBundleShortVersionString: "0.14.2"
+        CFBundleVersion: "72"
         NSMicrophoneUsageDescription: >-
           LokalBot records your side of meetings from the microphone.
           Audio stays on this Mac unless you approve a transcription server;
@@ -255,8 +255,8 @@ targetTemplates:
         # private half signs the DMG. AppUpdateManager refuses to start Sparkle
         # unless these are real (see RELEASING.md), so forks with placeholder
         # values never self-update by accident.
-        SUFeedURL: https://github.com/stevyhacker/lokalbot/releases/latest/download/appcast.xml
-        SUPublicEDKey: R1A2lIfQ82UnkmUd12kwgpiS3tOlb6D0pVK8sKSrZdA=
+        SUFeedURL: https://github.com/1tuz/LokalBot/releases/latest/download/appcast.xml
+        SUPublicEDKey: a4Mtu93zOWEGjn5F2T+TAs6E9Zr+Ha55gRry5/+Ebz8=
         SUScheduledCheckInterval: 86400
         # New installs check automatically; Sparkle persists later user changes.
         SUEnableAutomaticChecks: true

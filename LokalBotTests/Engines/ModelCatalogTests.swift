@@ -22,13 +22,20 @@ final class ModelCatalogTests: XCTestCase {
 
     func testQualityCotypingModelIsPinnedAndOnlyOfferedForAutocomplete() throws {
         let entry = try XCTUnwrap(ModelCatalog.entry(id: ModelCatalog.qualityCotypingID))
-        XCTAssertEqual(entry.id, "gemma4-e2b-lokalbot-v4")
-        XCTAssertEqual(entry.fileName, "Gemma-4-E2B-LokalBot-v4-i1-Q6_K.gguf")
-        XCTAssertEqual(entry.sizeBytes, 3_845_323_008)
-        XCTAssertEqual(entry.sha256, "ea8c01dd28abaae0a6664eb9c1324f6bf6cd0ffef99dace496510f7cceb40581")
-        XCTAssertTrue(entry.url.contains("/resolve/e089648312aee558514a13dbbd4efb19a0b3eb25/"))
+        XCTAssertEqual(entry.id, "gemma4-e2b-lokalbot-v4-q5")
+        XCTAssertEqual(entry.fileName, "Gemma-4-E2B-LokalBot-v4-i1-Q5_K_M-pleQ4K.gguf")
+        XCTAssertEqual(entry.sizeBytes, 3_021_725_952)
+        XCTAssertEqual(entry.sha256, "fac8a71506ef985292edb5c1ef190ea07288a6cca2aba0428b07d0f5feefbdf4")
+        XCTAssertTrue(entry.url.contains("/resolve/58300b1a9d5545fe8225e73e6dc72db3cb5090c4/"))
         XCTAssertTrue(ModelCatalog.keystrokeScaleEntries(custom: []).contains(entry))
         XCTAssertFalse(ModelCatalog.mainLLMEntries(custom: []).contains(entry))
+        let previousV4 = try XCTUnwrap(ModelCatalog.entry(id: ModelCatalog.previousV4QualityCotypingID))
+        XCTAssertEqual(previousV4.id, "gemma4-e2b-lokalbot-v4")
+        XCTAssertEqual(previousV4.fileName, "Gemma-4-E2B-LokalBot-v4-i1-Q6_K.gguf")
+        XCTAssertEqual(previousV4.sizeBytes, 3_845_323_008)
+        XCTAssertEqual(previousV4.sha256, "ea8c01dd28abaae0a6664eb9c1324f6bf6cd0ffef99dace496510f7cceb40581")
+        XCTAssertTrue(ModelCatalog.keystrokeScaleEntries(custom: []).contains(previousV4))
+        XCTAssertFalse(ModelCatalog.mainLLMEntries(custom: []).contains(previousV4))
         let stock = try XCTUnwrap(ModelCatalog.entry(id: ModelCatalog.previousQualityCotypingID))
         XCTAssertEqual(stock.fileName, "gemma-4-E2B.i1-Q6_K.gguf")
         XCTAssertTrue(ModelCatalog.keystrokeScaleEntries(custom: []).contains(stock))
@@ -136,10 +143,10 @@ final class ModelCatalogTests: XCTestCase {
         XCTAssertTrue(TranscriptionModelChoice.allCases.contains(.qwenASR17B))
         XCTAssertTrue(TranscriptionModelChoice.allCases.contains(.qwenASR06BLokalBotV1))
         XCTAssertTrue(TranscriptionModelChoice.allCases.contains(.qwenASR06B))
-        XCTAssertEqual(TranscriptionModelChoice.recommended, .qwenASR17BLokalBotV3)
-        XCTAssertEqual(AppSettings().transcriptionModel, .qwenASR17BLokalBotV3)
-        XCTAssertEqual(ModelStackPreset.recommended.transcription, .qwenASR17BLokalBotV3)
-        XCTAssertEqual(ModelStackPreset.recommended.patch.transcription, .qwenASR17BLokalBotV3)
+        XCTAssertEqual(TranscriptionModelChoice.recommended, .speechRuntime)
+        XCTAssertEqual(AppSettings().transcriptionModel, .speechRuntime)
+        XCTAssertEqual(ModelStackPreset.recommended.transcription, .speechRuntime)
+        XCTAssertEqual(ModelStackPreset.recommended.patch.transcription, .speechRuntime)
         XCTAssertEqual(ModelStackPreset.lightweight.transcription, .qwenASR06BLokalBotV1)
         XCTAssertEqual(TranscriptionModelChoice.qwenASR17BLokalBotV3.displayName, "Qwen3-ASR 1.7B (LokalBot v3)")
         XCTAssertEqual(TranscriptionModelChoice.qwenASR17B.displayName, "Qwen3-ASR 1.7B")
@@ -170,7 +177,7 @@ final class ModelCatalogTests: XCTestCase {
 
     func testPresetModelSummaryNamesEveryRoleModel() {
         XCTAssertEqual(ModelStackPreset.recommended.modelSummary,
-                       "Transcribe: Qwen3-ASR 1.7B (LokalBot v3), Think: Qwen3.5 4B (LokalBot v4), Autocomplete: Gemma 4 E2B (LokalBot v4)")
+                       "Transcribe: Speech Runtime, Think: Qwen3.5 4B (LokalBot v4), Autocomplete: Gemma 4 E2B (LokalBot v4)")
         XCTAssertEqual(ModelStackPreset.lightweight.modelSummary,
                        "Transcribe: Qwen3-ASR 0.6B (LokalBot v1), Think: Qwen3.5 0.8B, Autocomplete: LFM2.5 1.2B Instruct")
     }

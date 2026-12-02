@@ -102,6 +102,7 @@ final class ModelRoles: ObservableObject {
         let funASRNanoDirectory: String?
         let remote: RemoteTranscriptionConfiguration?
         let appleSpeechLanguage: TranscriptionLanguage?
+        let speechRuntimeModelID: String?
 
         init(_ choice: TranscriptionModelChoice, _ settings: AppSettings) {
             id = choice.id
@@ -109,6 +110,7 @@ final class ModelRoles: ObservableObject {
             funASRNanoDirectory = choice == .funASRNano ? settings.funASRNanoModelDirectory : nil
             remote = choice == .remoteServer ? settings.remoteTranscription : nil
             appleSpeechLanguage = choice == .appleSpeech ? settings.transcriptionLanguage : nil
+            speechRuntimeModelID = choice == .speechRuntime ? settings.speechRuntimeModelID : nil
         }
     }
 
@@ -295,9 +297,11 @@ final class ModelRoles: ObservableObject {
         let selectionChanged = old.transcriptionModel != new.transcriptionModel
         let funASRDirectoryChanged = old.funASRNanoModelDirectory != new.funASRNanoModelDirectory
         let graniteConfigurationChanged = old.graniteSpeechModel != new.graniteSpeechModel
-        let changedAwayFromActiveSelection = selectionChanged
+        let runtimeModelChanged = old.speechRuntimeModelID != new.speechRuntimeModelID
+        let changedAwayFromActiveSelection = (selectionChanged || runtimeModelChanged)
             && preparationTask?.id == old.transcriptionModel.id
-            && preparationTask?.id != new.transcriptionModel.id
+            && (selectionChanged ? preparationTask?.id != new.transcriptionModel.id
+                : preparationTask?.configuration != TranscriptionConfiguration(new.transcriptionModel, new))
         let invalidatedActiveGranitePreparation = graniteConfigurationChanged
             && preparationTask?.id == TranscriptionModelChoice.graniteSpeech.id
         let invalidatedFunASR = funASRDirectoryChanged
@@ -332,11 +336,17 @@ final class ModelRoles: ObservableObject {
             downloads.download(entry, storage: storage)
         }
         let selectedTranscriptionID = settings.transcriptionModel.id
+        if settings.transcriptionModel == .speechRuntime,
+           settings.speechRuntimeModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            readinessDidChange()
+            return
+        }
         let transcriptionIsDownloaded = downloadedTranscriptionModels(settings)
             .contains(selectedTranscriptionID)
         let transcriptionHasError = transcriptionErrors[selectedTranscriptionID]
             .map { !$0.isEmpty } ?? false
-        if transcriptionIsDownloaded && !transcriptionHasError {
+        if transcriptionIsDownloaded && !transcriptionHasError
+            && settings.transcriptionModel != .speechRuntime {
             readinessDidChange()
         } else {
             prepareTranscriptionModel(settings.transcriptionModel)
@@ -404,7 +414,7 @@ final class ModelRoles: ObservableObject {
         configuration: AppSettings
     ) async throws {
         let key = TranscriptionConfiguration(choice, configuration)
-        if choice != .funASRNano && choice != .appleSpeech,
+        if choice != .funASRNano && choice != .appleSpeech && choice != .speechRuntime,
            downloadedTranscriptionModels(configuration).contains(choice.id),
            preparationErrors[key] == nil {
             return
@@ -423,6 +433,14 @@ final class ModelRoles: ObservableObject {
         try Task.checkCancellation()
         if let error = preparationErrors[key] {
             throw ModelDownloadManager.PreparationError.failed(error)
+        }
+        if choice == .speechRuntime {
+            let status = configuration.transcriptionEngine(for: choice) as? SpeechRuntimeEngine
+            guard let status, await status.status().modelReady else {
+                throw ModelDownloadManager.PreparationError.failed(
+                    "The selected Speech Runtime model is unavailable or not loaded.")
+            }
+            return
         }
         guard choice == .appleSpeech || downloadedTranscriptionModels(configuration).contains(choice.id) else {
             throw ModelDownloadManager.PreparationError.failed(

@@ -89,6 +89,18 @@ class PublicationGateTests(unittest.TestCase):
         self.assertIn('needs: changes', job)
         self.assertIn("if: needs.changes.outputs.relevant == 'true'", job)
 
+    def test_speech_rc_tags_only_run_the_reusable_build_and_test_workflow(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        self.assertIn("if: github.event_name == 'push' && contains(github.ref_name, '-speech-rc.')\n"
+                      "    uses: ./.github/workflows/build.yml", workflow)
+        self.assertIn("if: (github.event_name == 'push' && !contains(github.ref_name, '-speech-rc.')) "
+                      "|| github.ref == 'refs/heads/master'", workflow)
+        for job in ['linux-windows', 'android']:
+            section = re.search(rf'^  {job}:\n(.*?)(?=^  [a-z0-9_-]+:|\Z)', workflow,
+                                re.MULTILINE | re.DOTALL).group(1)
+            self.assertIn("if: github.event_name == 'push' && !contains(github.ref_name, '-speech-rc.')", section)
+        self.assertEqual(set(release.GATES), {'build.yml', 'ci-helpers.yml', 'lint.yml', 'ui-tests.yml'})
+
     def test_new_failed_run_or_attempt_overrides_old_success(self):
         for newer in [dict(self.run, id=2, run_number=8, conclusion='failure'),
                       dict(self.run, run_attempt=2, conclusion='failure')]:
@@ -601,7 +613,7 @@ class NightlyTests(unittest.TestCase):
         self.assertIn('products_only: true', call)
         failed = nightly.split('\n  build-failed:\n', 1)[1]
         self.assertIn('needs: build', failed)
-        self.assertIn("if: failure() && github.event_name == 'schedule'", failed)
+        self.assertIn("if: failure() && github.event_name == 'schedule' && github.repository == 'stevyhacker/LokalBot'", failed)
         self.assertIn('gh issue create', failed)
 
     def test_a_drift_run_that_could_not_record_opens_an_issue(self):
@@ -611,7 +623,7 @@ class NightlyTests(unittest.TestCase):
         self.assertNotIn('continue-on-error', job)
         self.assertNotIn('|| true', compare)
         unchecked = job.split('      - name: Open or update the unchecked-drift issue\n', 1)[1]
-        self.assertIn("if: failure() && github.event_name != 'pull_request'", unchecked)
+        self.assertIn("if: failure() && github.event_name != 'pull_request' && github.repository == 'stevyhacker/LokalBot'", unchecked)
         self.assertIn('gh issue create', unchecked)
 
     def test_a_drift_run_without_the_key_is_a_notice_on_pull_requests_and_a_failure_elsewhere(self):
@@ -661,6 +673,7 @@ class ReleaseBundleAndRegistryTests(unittest.TestCase):
         release = (ROOT / '.github/workflows/release.yml').read_text()
         call = release.split('\n  mcp-registry:\n', 1)[1].split('\n\n', 1)[0]
         self.assertIn("if: github.event_name == 'push' && !contains(github.ref_name, '-')", call)
+        self.assertNotIn("github.repository", call)
         self.assertIn('needs: release', call)
         self.assertIn('uses: ./.github/workflows/mcp-registry.yml', call)
         self.assertIn('tag: ${{ github.ref_name }}', call)
@@ -668,7 +681,7 @@ class ReleaseBundleAndRegistryTests(unittest.TestCase):
             self.assertIn(grant, call)
 
     def test_the_bundle_is_attached_whatever_the_registry_switch_says(self):
-        self.assertIn("    if: github.event_name != 'pull_request'\n", self.bundle)
+        self.assertIn("    if: github.event_name != 'pull_request' && github.repository == 'stevyhacker/LokalBot'\n", self.bundle)
         steps = self.bundle.split('    steps:\n', 1)[1]
         self.assertIn('./Scripts/release/build-mcpb.sh', steps)
         self.assertIn('gh release upload "$TAG"', steps)
@@ -685,7 +698,7 @@ class ReleaseBundleAndRegistryTests(unittest.TestCase):
                 self.assertEqual(output, '')
         publish = self.workflow.split('\n  publish:\n', 1)[1].split('    steps:', 1)[0]
         self.assertIn('needs: bundle', publish)
-        self.assertIn("if: needs.bundle.outputs.publish == 'true'", publish)
+        self.assertIn("if: needs.bundle.outputs.publish == 'true' && github.repository == 'stevyhacker/LokalBot'", publish)
 
 
 class WorkdayBesideUnitTestsTests(unittest.TestCase):

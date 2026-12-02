@@ -127,7 +127,7 @@ struct ModelsPagePresentation: Equatable {
         let plan = OnboardingDownloadPlan(settings: target, statuses: [:], includeAutocomplete: true,
                                           started: false, readyBefore: [], availableBytes: nil)
         guard plan.models.count == ModelRole.allCases.count,
-              !plan.models.contains(where: { $0.bytes == nil }) else { return nil }
+              !plan.models.contains(where: { $0.downloads && $0.bytes == nil }) else { return nil }
         return plan.models.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
     }
 

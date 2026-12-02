@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only release validation; --metadata-only checks version/build consistency for general CI."""
 import argparse
+import base64
 import plistlib
 from pathlib import Path
 import re
@@ -15,6 +16,7 @@ def git(root, *args):
 PORT_MANIFEST = "LinuxWindows/Cargo.toml"
 PORT_LOCKFILE = "LinuxWindows/Cargo.lock"
 PORT_UPDATE_KEY = "LinuxWindows/crates/lokalbot-update/src/lib.rs"
+SPARKLE_KEY_PLACEHOLDER = "REPLACE_WITH_GENERATED_SPARKLE_PUBLIC_ED_KEY"
 ANDROID_BUILD = "Companion/android/app/build.gradle.kts"
 IOS_PROJECT = "Companion/ios/project.yml"
 
@@ -89,12 +91,34 @@ def validate_ios_version(root, version, build):
         raise ValueError(f"{IOS_PROJECT} and Info.plist disagree on the version; run Scripts/release/bump-version.py")
 
 
-def validate_port_update_key(root, info):
+def validate_port_update_key(root, info, *, require_config=False):
     """Linux and Windows updates verify against the macOS app's Sparkle key."""
     source = (root / PORT_UPDATE_KEY).read_text()
     embedded = re.search(r'^pub const PUBLIC_KEY: &str = "([^"]+)";', source, re.MULTILINE)
     if not embedded or embedded[1] != info.get("SUPublicEDKey"):
         raise ValueError(f"{PORT_UPDATE_KEY} and Info.plist disagree on SUPublicEDKey")
+    project = (root / "project.yml").read_text()
+    project_key = re.search(r"^\s+SUPublicEDKey:\s*([^\s#]+)", project, re.MULTILINE)
+    project_feed = re.search(r"^\s+SUFeedURL:\s*([^\s#]+)", project, re.MULTILINE)
+    if not project_key or project_key[1] != info.get("SUPublicEDKey"):
+        raise ValueError("project.yml and Info.plist disagree on SUPublicEDKey")
+    feed = info.get("SUFeedURL", "")
+    if not project_feed or project_feed[1] != feed:
+        raise ValueError("project.yml and Info.plist disagree on SUFeedURL")
+    if not re.fullmatch(
+        r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/latest/download/appcast\.xml",
+        feed,
+    ):
+        raise ValueError("SUFeedURL must be a pinned GitHub repository's stable appcast feed")
+    if require_config:
+        if info.get("SUPublicEDKey") == SPARKLE_KEY_PLACEHOLDER:
+            raise ValueError("Generate a Sparkle key and pin its public key before releasing")
+        try:
+            key = base64.b64decode(info["SUPublicEDKey"], validate=True)
+        except (ValueError, TypeError):
+            raise ValueError("SUPublicEDKey must be a base64 Sparkle Ed25519 public key") from None
+        if len(key) != 32:
+            raise ValueError("SUPublicEDKey must decode to a 32-byte Ed25519 public key")
 
 
 def validate(root, *, version=None, candidate=False, staged=False, remote="origin", metadata_only=False):
@@ -115,7 +139,7 @@ def validate(root, *, version=None, candidate=False, staged=False, remote="origi
         if matches != [value]:
             raise ValueError(f"project.yml and Info.plist disagree on {key}")
     validate_port_version(root, actual)
-    validate_port_update_key(root, info)
+    validate_port_update_key(root, info, require_config=not metadata_only)
     validate_android_version(root, actual, build)
     validate_ios_version(root, actual, build)
     if metadata_only:

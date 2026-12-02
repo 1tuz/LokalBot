@@ -30,6 +30,7 @@ struct ModelPickerSheet: View {
     @State private var funASRNanoDirectory: String
     @State private var folderError: String?
     @State private var granite: GraniteSpeechModelConfiguration
+    @State private var speechRuntimeModelID: String
     @State private var remoteTranscriptionURL: String
     @State private var remoteTranscriptionModel: String
     @State private var remoteTranscriptionKey = ""
@@ -67,6 +68,7 @@ struct ModelPickerSheet: View {
         _geminiConsent = State(initialValue: SubscriptionPlan.gemini.isApproved(in: settings))
         _funASRNanoDirectory = State(initialValue: settings.funASRNanoModelDirectory)
         _granite = State(initialValue: settings.graniteSpeechModel)
+        _speechRuntimeModelID = State(initialValue: settings.speechRuntimeModelID)
         _remoteTranscriptionURL = State(initialValue: settings.remoteTranscriptionBaseURL)
         _remoteTranscriptionModel = State(initialValue: settings.remoteTranscriptionModel)
         _remoteTranscriptionKeySaved = State(initialValue: !settings.remoteTranscriptionAPIKey.isEmpty)
@@ -128,6 +130,7 @@ struct ModelPickerSheet: View {
         case .transcription:
             ModelSelectionPatch(
                 transcription: clearsFunASRSelection ? nil : transcription,
+                speechRuntimeModelID: transcription == .speechRuntime ? speechRuntimeModelID : nil,
                 granite: transcription == .graniteSpeech ? granite : nil,
                 funASRNanoDirectory: transcription == .funASRNano
                     || (funASRNanoDirectory.isEmpty && !app.settings.funASRNanoModelDirectory.isEmpty)
@@ -174,7 +177,8 @@ struct ModelPickerSheet: View {
 
     private var needsDownload: Bool {
         if role == .transcription {
-            if transcription == .funASRNano || transcription == .remoteServer || transcription.isBuiltInSystem {
+            if transcription == .funASRNano || transcription == .remoteServer
+                || transcription.isBuiltInSystem || transcription == .speechRuntime {
                 return false
             }
             return !TranscriptionModelStore.isDownloaded(transcription, graniteConfiguration: granite, funASRNanoDirectory: funASRNanoDirectory)
@@ -243,6 +247,9 @@ struct ModelPickerSheet: View {
             if case .server = cotypingDraft.route(in: app.settings) { return true }
             return false
         }
+        if role == .transcription, transcription == .speechRuntime {
+            return !speechRuntimeModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         return role == .transcription || (role == .dictation && selectedID.isEmpty) || selectedEntry != nil
     }
 
@@ -258,6 +265,7 @@ struct ModelPickerSheet: View {
         case .transcription:
             switch transcription {
             case .graniteSpeech: granite.displayName
+            case .speechRuntime: "Speech Runtime — \(speechRuntimeModelID)"
             case .remoteServer: remoteTranscriptionDraft.displayName
             default: transcription.displayName
             }
@@ -403,7 +411,8 @@ struct ModelPickerSheet: View {
                 if role == .dictation, query.isEmpty {
                     ModelChoiceRow(title: "Use Think", detail: ModelSettingsPresentation.destination(app.settings),
                                    inUse: app.settings.dictationCompositionBuiltInModelID.isEmpty,
-                                   available: true, progress: nil)
+                                   available: true, progress: nil,
+                                   language: app.settings.appLanguage)
                         .tag("")
                 }
                 if role == .transcription {
@@ -414,12 +423,13 @@ struct ModelPickerSheet: View {
                             title: choice == .graniteSpeech ? granite.displayName : choice.displayName,
                             detail: transcriptionSize(choice),
                             inUse: choice == app.settings.transcriptionModel,
-                            available: choice == .appleSpeech ? appleAvailable : TranscriptionModelStore.isDownloaded(
-                                choice, graniteConfiguration: granite, funASRNanoDirectory: funASRNanoDirectory),
+                            available: choice == .speechRuntime || (choice == .appleSpeech ? appleAvailable : TranscriptionModelStore.isDownloaded(
+                                choice, graniteConfiguration: granite, funASRNanoDirectory: funASRNanoDirectory)),
                             progress: status.progress,
                             blocked: choice == .appleSpeech && !appleAvailable,
                             builtInSystem: choice.isBuiltInSystem,
-                            unavailableText: "Unavailable")
+                            unavailableText: "Unavailable",
+                            language: app.settings.appLanguage)
                         .tag(choice.id)
                     }
                 } else {
@@ -431,7 +441,8 @@ struct ModelPickerSheet: View {
                                 && (role != .autocomplete || app.settings.cotypingBackend == .onDevice),
                             available: isDownloaded(entry),
                             progress: downloads.progress[entry.id],
-                            blocked: downloadBlocker(entry) != nil)
+                            blocked: downloadBlocker(entry) != nil,
+                            language: app.settings.appLanguage)
                         .tag(entry.id)
                     }
                 }
@@ -483,7 +494,7 @@ struct ModelPickerSheet: View {
             guard !choice.isRemote else { return false }
             let downloaded = TranscriptionModelStore.isDownloaded(choice, graniteConfiguration: granite, funASRNanoDirectory: funASRNanoDirectory)
             return (!choice.isLegacy || downloaded || choice == app.settings.transcriptionModel)
-                && (!installedOnly || downloaded)
+                && (!installedOnly || downloaded || choice == .speechRuntime)
                 && (query.isEmpty || "\(choice.displayName) \(choice.blurb)".localizedCaseInsensitiveContains(query))
         }
     }
@@ -491,6 +502,7 @@ struct ModelPickerSheet: View {
     private func transcriptionSize(_ choice: TranscriptionModelChoice) -> String {
         if choice == .appleSpeech { return app.settings.appLanguage.localized("Built into macOS") }
         if choice == .funASRNano { return app.settings.appLanguage.localized("Local model folder") }
+        if choice == .speechRuntime { return "Shared runtime · \(speechRuntimeModelID)" }
         guard let bytes = ModelSettingsPresentation.estimatedTranscriptionBytes(choice, granite: granite) else {
             return "Download size varies"
         }
@@ -504,6 +516,9 @@ struct ModelPickerSheet: View {
                 .font(.scaled(.body)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if role == .transcription, transcription == .funASRNano { funASRFolderPicker }
+            if role == .transcription, transcription == .speechRuntime {
+                SpeechRuntimeCatalogView(modelID: $speechRuntimeModelID)
+            }
             if role == .transcription, transcription == .appleSpeech, let blocker = selectedBlocker {
                 Label(blocker, systemImage: "exclamationmark.triangle")
                     .font(.scaled(.callout)).foregroundStyle(.orange)
@@ -1044,6 +1059,61 @@ struct ModelPickerSheet: View {
     }
 }
 
+private struct SpeechRuntimeCatalogView: View {
+    @Binding var modelID: String
+    @State private var models: [SpeechRuntimeEngine.RuntimeModel] = []
+    @State private var error: String?
+
+    private var selectedModel: SpeechRuntimeEngine.RuntimeModel? {
+        models.first { $0.model == modelID }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: selectedModel?.loaded == true ? "checkmark.circle.fill" : "waveform")
+                .foregroundStyle(selectedModel?.loaded == true ? .green : .secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(error ?? (selectedModel == nil
+                    ? "Select a model offered by the connected Speech Runtime."
+                    : selectedModel?.loaded == true ? "Selected runtime model is ready."
+                        : "Selected runtime model will load when used."))
+                    .font(.scaled(.callout))
+                Text("Available models")
+                    .font(.scaled(.caption)).foregroundStyle(.secondary)
+                if !models.isEmpty || !modelID.isEmpty {
+                    Picker("Runtime model", selection: $modelID) {
+                        Text("Choose a model").tag("")
+                        if !modelID.isEmpty && !models.contains(where: { $0.model == modelID }) {
+                            HStack(spacing: 2) {
+                                Text("Unavailable")
+                                Text(verbatim: modelID)
+                            }
+                            .tag(modelID)
+                        }
+                        ForEach(models) { model in
+                            Text(model.model).tag(model.model)
+                        }
+                    }
+                    .accessibilityIdentifier("models.picker.speechRuntimeModel")
+                }
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                do {
+                    let catalog = try await SpeechRuntimeEngine.shared.catalog()
+                    models = catalog.filter(\.supportsBatchTranscription)
+                    error = nil
+                } catch {
+                    models = []
+                    self.error = error.localizedDescription
+                }
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+}
+
 private struct ModelChoiceRow: View {
     let title: String
     let detail: String
@@ -1053,11 +1123,13 @@ private struct ModelChoiceRow: View {
     var blocked = false
     var builtInSystem = false
     var unavailableText = "Needs re-adding"
+    let language: AppLanguage
 
-    private var status: String {
-        if inUse { return "In use" }
+    private var downloadStatus: String? {
+        if !available && !blocked { return "Not downloaded" }
+        guard !inUse else { return nil }
         if available { return builtInSystem ? "Available" : "Downloaded" }
-        return blocked ? unavailableText : "Available"
+        return unavailableText
     }
 
     var body: some View {
@@ -1068,9 +1140,16 @@ private struct ModelChoiceRow: View {
             }
             Spacer()
             if let progress { ProgressView(value: progress).frame(width: 70) }
-            Text(status)
-                .font(.scaled(.callout))
-                .foregroundStyle(blocked && !inUse ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+            VStack(alignment: .trailing, spacing: 2) {
+                if inUse {
+                    Text(language.localized("In use"))
+                }
+                if let downloadStatus {
+                    Text(language.localized(downloadStatus))
+                }
+            }
+            .font(.scaled(.callout))
+            .foregroundStyle(blocked && !inUse ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
         }
         .padding(.vertical, 6)
         .accessibilityElement(children: .combine)

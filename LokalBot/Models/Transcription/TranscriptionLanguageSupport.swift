@@ -28,7 +28,8 @@ extension TranscriptionModelChoice {
         case .parakeetUltra, .parakeetV3: .scriptHint
         case .remoteServer: .serverDependent
         case .parakeetV2, .qwenASR17BLokalBotV3, .qwenASR17B, .qwenASR06BLokalBotV1, .qwenASR06B,
-             .graniteSpeech, .graniteSpeech5, .funASRNano, .senseVoice, .gigaamRussian, .cohere: .unsupported
+             .graniteSpeech, .graniteSpeech5, .funASRNano, .senseVoice, .gigaamRussian, .cohere,
+             .speechRuntime: .unsupported
         }
     }
 
@@ -40,6 +41,10 @@ extension TranscriptionModelChoice {
     }
 
     func languageSelectionMessage(for language: TranscriptionLanguage) -> String? {
+        if self == .speechRuntime {
+            return language == .auto ? nil :
+                "Speech Runtime models use automatic language detection. The selected language is not applied by this runtime model."
+        }
         if self == .appleSpeech {
             if language == .auto {
                 return "Apple Speech uses your preferred macOS language when supported. Choose a language for recordings in another language."

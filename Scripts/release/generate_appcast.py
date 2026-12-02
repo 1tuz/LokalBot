@@ -27,6 +27,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import os
 import plistlib
@@ -38,6 +39,7 @@ import urllib.parse
 from pathlib import Path
 
 DEFAULT_REPO = "OWNER/REPO"
+SPARKLE_KEY_PLACEHOLDER = "REPLACE_WITH_GENERATED_SPARKLE_PUBLIC_ED_KEY"
 SIGNATURE_PATTERN = re.compile(r'sparkle:edSignature="([^"]+)"\s+length="([^"]+)"')
 DEFAULT_MINIMUM_SYSTEM_VERSION = "15.0"
 
@@ -149,6 +151,24 @@ def read_app_metadata(app_path: Path) -> dict:
         raise SystemExit(f"Info.plist not found in app bundle: {info_path}")
     with info_path.open("rb") as handle:
         return plistlib.load(handle)
+
+
+def validate_app_update_configuration(app_path: Path | None, repo: str) -> None:
+    if app_path is None:
+        raise SystemExit("Pass --app so the release feed and Sparkle public key can be checked against the shipped app.")
+    info = read_app_metadata(app_path.expanduser().resolve())
+    expected_feed = f"https://github.com/{repo}/releases/latest/download/appcast.xml"
+    if info.get("SUFeedURL") != expected_feed:
+        raise SystemExit(f"The app SUFeedURL must point to this release repository: {expected_feed}")
+    public_key = info.get("SUPublicEDKey")
+    if not isinstance(public_key, str) or public_key == SPARKLE_KEY_PLACEHOLDER:
+        raise SystemExit("Generate a Sparkle key and pin its public key in the app before publishing.")
+    try:
+        key = base64.b64decode(public_key, validate=True)
+    except (ValueError, TypeError):
+        raise SystemExit("The app SUPublicEDKey must be a base64 Sparkle Ed25519 public key.") from None
+    if len(key) != 32:
+        raise SystemExit("The app SUPublicEDKey must decode to a 32-byte Ed25519 public key.")
 
 
 def resolve_versions(args: argparse.Namespace) -> tuple[str, str, str]:
@@ -267,7 +287,9 @@ def render_appcast(template_path: Path, replacements: dict[str, str]) -> str:
 def main() -> int:
     args = parse_args()
     if args.repo == DEFAULT_REPO:
-        raise SystemExit('Pass --repo with the real "owner/repo" slug, for example stevyhacker/lokalbot.')
+        raise SystemExit('Pass --repo with the real "owner/repo" slug, for example 1tuz/LokalBot.')
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
+        raise SystemExit('Pass --repo as a GitHub "owner/repo" slug.')
 
     archive = Path(args.archive).expanduser().resolve()
     if not archive.is_file():
@@ -280,6 +302,8 @@ def main() -> int:
     )
     if not template_path.is_file():
         raise SystemExit(f"Template does not exist: {template_path}")
+
+    validate_app_update_configuration(Path(args.app) if args.app else None, args.repo)
 
     short_version, build_version, minimum_system = resolve_versions(args)
 

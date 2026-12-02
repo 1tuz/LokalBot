@@ -44,6 +44,7 @@ enum ModelsSettingsSheet: String, Identifiable {
 
 struct ModelSelectionPatch: Equatable {
     var transcription: TranscriptionModelChoice?
+    var speechRuntimeModelID: String?
     var granite: GraniteSpeechModelConfiguration?
     var funASRNanoDirectory: String?
     var remoteTranscriptionBaseURL: String?
@@ -74,6 +75,7 @@ struct ModelSelectionPatch: Equatable {
     func applying(to settings: AppSettings) -> AppSettings {
         var next = settings
         if let transcription { next.transcriptionModel = transcription }
+        if let speechRuntimeModelID { next.speechRuntimeModelID = speechRuntimeModelID }
         if let granite { next.graniteSpeechModel = granite }
         if let funASRNanoDirectory { next.funASRNanoModelDirectory = funASRNanoDirectory }
         if let remoteTranscriptionBaseURL { next.remoteTranscriptionBaseURL = remoteTranscriptionBaseURL }
@@ -100,6 +102,7 @@ struct ModelSelectionPatch: Equatable {
     func inverse(in settings: AppSettings) -> Self {
         Self(
             transcription: transcription.map { _ in settings.transcriptionModel },
+            speechRuntimeModelID: speechRuntimeModelID.map { _ in settings.speechRuntimeModelID },
             granite: granite.map { _ in settings.graniteSpeechModel },
             funASRNanoDirectory: funASRNanoDirectory.map { _ in settings.funASRNanoModelDirectory },
             remoteTranscriptionBaseURL: remoteTranscriptionBaseURL.map { _ in settings.remoteTranscriptionBaseURL },
@@ -132,6 +135,8 @@ struct ModelSelectionPatch: Equatable {
         let target = applying(to: original)
         if transcription == .appleSpeech,
            original.transcriptionLanguage != latest.transcriptionLanguage { return false }
+        if transcription == .speechRuntime,
+           original.speechRuntimeModelID != latest.speechRuntimeModelID { return false }
         if transcription == .graniteSpeech,
            original.graniteSpeechModel != latest.graniteSpeechModel { return false }
         if transcriptionToPrepare == .funASRNano,
@@ -191,6 +196,24 @@ enum ModelStackPreset: String, CaseIterable, Identifiable {
     }
     static func matching(_ settings: AppSettings) -> Self? {
         allCases.first { $0.patch.matches(settings) }
+    }
+
+    static let minimumRecommendedMemoryBytes: UInt64 = 16 * 1_073_741_824
+
+    static func defaultPreset(
+        for capability: HardwareCapability = HardwareCapabilityProbe.current()
+    ) -> Self {
+        guard capability.physicalMemoryBytes >= minimumRecommendedMemoryBytes else {
+            return .lightweight
+        }
+        let preset = ModelStackPreset.recommended
+        let stackBytes = [preset.mainModelID, preset.autocompleteModelID]
+            .compactMap { ModelCatalog.entry(id: $0)?.sizeBytes }
+            .reduce(Int64(1_073_741_824), +)
+        if ModelFit.evaluate(modelSizeGB: Double(stackBytes) / 1_073_741_824, capability: capability) == .comfortable {
+            return .recommended
+        }
+        return .lightweight
     }
 }
 
@@ -303,7 +326,7 @@ enum ModelSettingsPresentation {
         case .graniteSpeech5:
             safeCombinedBytes(GraniteSpeechModelConfiguration.speech5.model.sizeBytes,
                               GraniteSpeechModelConfiguration.speech5.projector.sizeBytes)
-        case .cohere, .senseVoice, .gigaamRussian, .funASRNano, .appleSpeech, .remoteServer: nil
+        case .cohere, .senseVoice, .gigaamRussian, .funASRNano, .appleSpeech, .speechRuntime, .remoteServer: nil
         }
     }
 

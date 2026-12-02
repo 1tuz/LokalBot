@@ -4,6 +4,16 @@ import XCTest
 
 @MainActor
 final class ProcessingPipelineAutomationGateTests: XCTestCase {
+    func testSpeechRuntimeAutomationRequiresAnExplicitModelSelection() {
+        var settings = AppSettings()
+        settings.transcriptionModel = .speechRuntime
+
+        XCTAssertFalse(ProcessingPipeline.defaultAutomationReadiness.transcription(settings))
+
+        settings.speechRuntimeModelID = "gigaam-v4-rnnt"
+        XCTAssertTrue(ProcessingPipeline.defaultAutomationReadiness.transcription(settings))
+    }
+
     func testCaptureDefersDurableJobsWithoutBurningAttemptsAndResumesOnStop() async throws {
         let root = try makeRoot()
         let jobs = PipelineJobStore(databaseURL: root.appendingPathComponent("jobs.sqlite"))

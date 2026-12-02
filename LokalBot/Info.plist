@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.14.0</string>
+	<string>0.14.2</string>
 	<key>CFBundleVersion</key>
-	<string>70</string>
+	<string>72</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>NSAppTransportSecurity</key>
@@ -71,9 +71,9 @@
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>https://github.com/stevyhacker/lokalbot/releases/latest/download/appcast.xml</string>
+	<string>https://github.com/1tuz/LokalBot/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
-	<string>R1A2lIfQ82UnkmUd12kwgpiS3tOlb6D0pVK8sKSrZdA=</string>
+	<string>a4Mtu93zOWEGjn5F2T+TAs6E9Zr+Ha55gRry5/+Ebz8=</string>
 	<key>SUScheduledCheckInterval</key>
 	<integer>86400</integer>
 </dict>

@@ -70,7 +70,10 @@ final class OnboardingFlowTests: XCTestCase {
                        [.microphone, .accessibility, .screenRecording])
         var manual = draft(dayMemory: false, mode: .activityOnly)
         manual.recordsDetectedCalls = false
-        XCTAssertEqual(OnboardingAccess.permissions(for: manual), [.microphone], "Record still needs the microphone")
+        XCTAssertEqual(OnboardingAccess.permissions(for: manual), [], "microphone is not forced when automatic meeting capture is off")
+        var manualWithDayMemory = draft(dayMemory: true, mode: .activityOnly)
+        manualWithDayMemory.recordsDetectedCalls = false
+        XCTAssertEqual(OnboardingAccess.permissions(for: manualWithDayMemory), [.accessibility])
     }
 
     func testPermissionRowsShowTheirRealState() {
@@ -198,7 +201,13 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertNil(OnboardingStep.download.next)
     }
 
-    private func plan(_ statuses: [ModelRole: ModelRoleStatus] = [:], settings: AppSettings = AppSettings(),
+    nonisolated private static func downloadableSettings() -> AppSettings {
+        var settings = AppSettings()
+        settings.transcriptionModel = .qwenASR17BLokalBotV3
+        return settings
+    }
+
+    private func plan(_ statuses: [ModelRole: ModelRoleStatus] = [:], settings: AppSettings = downloadableSettings(),
                       autocomplete: Bool = false, started: Bool = false, readyBefore: Set<ModelRole> = [],
                       available: Int64? = 200_000_000_000) -> OnboardingDownloadPlan {
         OnboardingDownloadPlan(settings: settings, statuses: statuses, includeAutocomplete: autocomplete,
@@ -336,16 +345,110 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertEqual(ready.models.first { $0.role == .transcribe }?.state, .ready)
     }
 
-    func testSampleMeetingChosenInSetupWaitsForItsModels() throws {
-        let app = AppState()
-        try XCTSkipIf(app.modelRoles.snapshot.meetingReady, "this library already has its models")
-        app.openSampleMeetingWhenReady()
-        XCTAssertTrue(app.sampleMeetingWaitsForModels, "nothing is added before the models are here")
-        XCTAssertNil(app.sampleMeeting)
-        app.openWaitingSampleMeeting()
-        XCTAssertTrue(app.sampleMeetingWaitsForModels)
-        XCTAssertNil(app.sampleMeeting)
-        XCTAssertFalse(app.showsSampleSetup, "setup's choice never opens the download sheet")
+    func testSpeechRuntimeTranscriptionDownloadsNothingAndNeedsSetup() throws {
+        let settings = AppSettings()
+        let waiting = plan(settings: settings)
+        let transcribe = try XCTUnwrap(waiting.models.first { $0.role == .transcribe })
+        XCTAssertEqual(transcribe.name, "Speech Runtime")
+        XCTAssertFalse(transcribe.downloads)
+        XCTAssertNil(transcribe.bytes)
+        XCTAssertEqual(transcribe.state, .needsSetup)
+        XCTAssertEqual(waiting.selected, [.transcribe, .think])
+        XCTAssertEqual(waiting.remainingBytes, bytes(.think, in: waiting))
+        XCTAssertEqual(waiting.totalBytes, bytes(.think, in: waiting))
+        XCTAssertTrue(plan(settings: settings, available: 6_000_000_000).fitsOnDisk)
+
+        var chosen = settings
+        chosen.speechRuntimeModelID = "parakeet-ultra"
+        XCTAssertEqual(plan(settings: chosen).models.first { $0.role == .transcribe }?.name,
+                       "Speech Runtime — parakeet-ultra")
+
+        let offline = plan([.transcribe: .needsAttention("Speech Runtime is not running."), .think: .ready],
+                           settings: settings)
+        XCTAssertEqual(offline.models.first { $0.role == .transcribe }?.state, .needsSetup)
+        XCTAssertEqual(offline.phase, .finished)
+        XCTAssertFalse(offline.allReady)
+
+        let ready = plan([.transcribe: .ready, .think: .ready], settings: settings)
+        XCTAssertEqual(ready.phase, .finished)
+        XCTAssertTrue(ready.allReady)
+    }
+
+    func testSmallMemoryMacDefaultsToLightweightPresetAndFreshInstall() {
+        let gib: UInt64 = 1_073_741_824
+        let mac8GB = HardwareCapability(physicalMemoryBytes: 8 * gib, isAppleSilicon: true)
+        let mac12GB = HardwareCapability(physicalMemoryBytes: 12 * gib, isAppleSilicon: true)
+        let mac16GB = HardwareCapability(physicalMemoryBytes: 16 * gib, isAppleSilicon: true)
+        let mac32GB = HardwareCapability(physicalMemoryBytes: 32 * gib, isAppleSilicon: true)
+
+        XCTAssertEqual(ModelStackPreset.defaultPreset(for: mac8GB), .lightweight)
+        XCTAssertEqual(ModelStackPreset.defaultPreset(for: mac12GB), .lightweight)
+        XCTAssertEqual(ModelStackPreset.defaultPreset(for: mac16GB), .recommended)
+        XCTAssertEqual(ModelStackPreset.defaultPreset(for: mac32GB), .recommended)
+
+        let fresh8GB = AppSettings.load(from: defaults, capability: mac8GB)
+        XCTAssertEqual(ModelStackPreset.matching(fresh8GB), .lightweight)
+        XCTAssertEqual(fresh8GB.builtInModelID, ModelStackPreset.lightweight.mainModelID)
+        XCTAssertEqual(fresh8GB.transcriptionModel, ModelStackPreset.lightweight.transcription)
+        XCTAssertEqual(fresh8GB.cotypingBuiltInModelID, ModelStackPreset.lightweight.autocompleteModelID)
+
+        let fresh16GB = AppSettings.load(from: defaults, capability: mac16GB)
+        XCTAssertEqual(ModelStackPreset.matching(fresh16GB), .recommended)
+        XCTAssertEqual(fresh16GB.builtInModelID, ModelStackPreset.recommended.mainModelID)
+        XCTAssertEqual(fresh16GB.transcriptionModel, ModelStackPreset.recommended.transcription)
+    }
+
+    func testAppleBuiltInOptionHasZeroDownloadBytesAndSurfacesWhenAvailable() {
+        XCTAssertEqual(
+            OnboardingModelOption.availableCases(appleBuiltInAvailable: false),
+            [.recommended, .lightweight])
+        XCTAssertEqual(
+            OnboardingModelOption.availableCases(appleBuiltInAvailable: true),
+            [.recommended, .lightweight, .appleBuiltIn])
+
+        let settings = OnboardingModelOption.appleBuiltIn.patch.applying(to: AppSettings())
+        XCTAssertEqual(settings.transcriptionModel, .appleSpeech)
+        XCTAssertEqual(settings.summarizerBackend, .appleIntelligence)
+        XCTAssertEqual(OnboardingModelOption.matching(settings), .appleBuiltIn)
+
+        let zeroDownloadPlan = plan([.transcribe: .ready, .think: .ready], settings: settings)
+        XCTAssertEqual(zeroDownloadPlan.phase, .finished)
+        XCTAssertEqual(zeroDownloadPlan.remainingBytes, 0)
+        XCTAssertTrue(zeroDownloadPlan.allReady)
+    }
+
+    func testActivityOnlySetupLabelMatchesWindowTitleBehavior() {
+        XCTAssertEqual(AppSettings.ScreenContextCaptureMode.activityOnly.setupTitle, "App and window titles")
+    }
+
+    func testSampleMeetingChosenInSetupHydratesImmediatelyWithoutWaitingForModels() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OnboardingSample-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let app = AppState(storage: StorageManager(rootURL: root))
+        var testError: Error?
+        do {
+            XCTAssertFalse(app.modelRoles.snapshot.meetingReady)
+            app.openSampleMeetingWhenReady()
+            for _ in 0..<100 where app.sampleMeeting == nil {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let sample = try XCTUnwrap(
+                app.sampleMeeting,
+                "sample meeting must hydrate immediately without downloaded models")
+            XCTAssertFalse(app.sampleMeetingWaitsForModels)
+            XCTAssertFalse(app.showsSampleSetup)
+            let folder = sample.folderURL(in: app.storage)
+            let transcriptData = try Data(contentsOf: folder.appendingPathComponent("transcript.json"))
+            let transcript = try JSONDecoder().decode(Transcript.self, from: transcriptData)
+            XCTAssertEqual(transcript.engine, SampleMeeting.precomputedEngine)
+        } catch {
+            testError = error
+        }
+        await app.finishSearchIndexingForTesting()
+        if let testError { throw testError }
     }
 
     func testTimeLeftWaitsForASteadySpeed() {
