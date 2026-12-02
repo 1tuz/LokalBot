@@ -680,12 +680,15 @@ final class DictationCoordinator: ObservableObject {
             try Task.checkCancellation()
             guard generation == session else { return }
 
-            let spokenText = Transcript.normalizedText(
+            let rawText = Transcript.normalizedText(
                 transcript.segments.map(\.displayText).joined(separator: " "))
-            guard !spokenText.isEmpty else {
+            guard !rawText.isEmpty else {
                 completeWithMessage("No speech detected.", notice: .noSpeech)
                 return
             }
+            let spokenText = await DictationTranscriptNormalizer.normalize(rawText)
+            try Task.checkCancellation()
+            guard generation == session else { return }
 
             lastTranscript = spokenText
             if isLivePreviewEnabled {
@@ -1740,5 +1743,36 @@ private final class ResumeOnce<Value: Sendable>: @unchecked Sendable {
         self.continuation = nil
         lock.unlock()
         continuation?.resume(returning: value)
+    }
+}
+
+private enum DictationTranscriptNormalizer {
+    private static let endpoint = URL(string: "http://127.0.0.1:8477/v1/text/normalize")!
+    private static let session = InferenceURLSession.make(requestTimeout: 1, resourceTimeout: 2)
+
+    static func normalize(_ rawText: String) async -> String {
+        let tokenURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/SpeechRuntime/token")
+        guard let token = try? String(contentsOf: tokenURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else { return rawText }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "text": rawText,
+            "cleanup": true,
+            "suggest_similar": false,
+            "suggest_repairs": false,
+        ])
+        guard request.httpBody != nil,
+              let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
+              let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              result["raw_text"] as? String == rawText,
+              let normalized = result["text"] as? String,
+              !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return rawText }
+        return normalized
     }
 }

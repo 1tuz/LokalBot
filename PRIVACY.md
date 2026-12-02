@@ -424,6 +424,13 @@ The app may make these outbound connections:
 - **Updates:** the public GitHub Releases appcast and a signed update. Automatic
   checks are enabled for new installs and can be disabled in Settings; you can
   also run a manual check.
+- **Local dictation cleanup (optional):** when Speech Runtime's local token
+  exists under `~/Library/Application Support/SpeechRuntime/token`, the final
+  dictation transcript is sent to `127.0.0.1:8477` for shared-dictionary
+  normalization. The request uses the local bearer token and cannot redirect
+  outside that loopback origin. If Speech Runtime is unavailable or rejects the
+  request, LokalBot uses the original ASR text. The transcript is not sent to a
+  remote host by this feature.
 - **Email (optional):** nothing is read until you connect an account under
   Settings → Email, after a notice that says what is read. LokalBot
   signs in to Google with its own OAuth client, which has no secret: Google's
