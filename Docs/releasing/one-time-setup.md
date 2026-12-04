@@ -4,9 +4,9 @@ Part of the [release runbook](../../RELEASING.md).
 
 ## 1. Point the project at a GitHub repo
 
-The canonical remote is `https://github.com/stevyhacker/lokalbot.git`. If you
-are starting from a fresh clone or fork, set the real `owner/repo` slug anywhere
-the examples below still use `OWNER/REPO`.
+This fork publishes updates from `https://github.com/1tuz/LokalBot`. If you
+start another fork, replace the repository slug in the app's `SUFeedURL` and
+release commands with that fork's `owner/repo` before publishing.
 
 Create a new remote only for a fresh repository:
 
@@ -50,13 +50,16 @@ Add the Sparkle Info.plist keys via `project.yml` (so xcodegen writes them into
 `LokalBot.app/Contents/Info.plist`). Under `targets.LokalBot.info.properties`:
 
 ```yaml
-        SUFeedURL: https://github.com/stevyhacker/lokalbot/releases/latest/download/appcast.xml
-        SUPublicEDKey: R1A2lIfQ82UnkmUd12kwgpiS3tOlb6D0pVK8sKSrZdA=
+        SUFeedURL: https://github.com/1tuz/LokalBot/releases/latest/download/appcast.xml
+        SUPublicEDKey: REPLACE_WITH_GENERATED_SPARKLE_PUBLIC_ED_KEY
         SUEnableAutomaticChecks: true        # default on for new installs
 ```
 
-`SUPublicEDKey` must match the private key used by `sign_update` at release time.
-A mismatch makes every installed copy reject the update silently.
+Replace the key placeholder with the fork's generated public key in both
+`project.yml` and `LokalBot/Info.plist`. It must match the private key used by
+`sign_update` at release time. The release preflight rejects an unset or
+malformed key. See [Fork updates](fork-updates.md) for feed isolation, shared
+library data, and signing-identity limits.
 
 > Adding the Sparkle **framework** to the app (the `SPUStandardUpdaterController`
 > wiring) is separate from this runbook; this document covers building, signing,

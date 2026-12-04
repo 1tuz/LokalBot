@@ -73,6 +73,14 @@ final class UkrainianTranscriptionTests: XCTestCase {
         XCTAssertNotNil(TranscriptionModelChoice.remoteServer.languageSelectionMessage(for: .uk))
     }
 
+    func testSpeechRuntimeLanguageSettingExplainsParakeetUltraIgnoresHints() {
+        XCTAssertNil(TranscriptionModelChoice.speechRuntime.languageSelectionMessage(for: .auto))
+        XCTAssertTrue(try XCTUnwrap(
+            TranscriptionModelChoice.speechRuntime.languageSelectionMessage(for: .language(.ru)))
+            .contains("automatic language detection"))
+        XCTAssertFalse(TranscriptionModelChoice.speechRuntime.isLanguageSelectable(.uk))
+    }
+
     func testMultilingualParakeetReceivesUkrainianButOnlyConstrainsScript() throws {
         for variant in [ParakeetEngine.Variant.ultra, .v3] {
             let hint = try XCTUnwrap(ParakeetEngine.languageHint("uk", variant: variant))

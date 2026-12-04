@@ -65,10 +65,24 @@ impl Updater {
         debug_build: bool,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Option<Self> {
+        let embedded_key = PublicKey::embedded();
+        let local_key = env(FEED_URL_ENV)
+            .filter(|url| {
+                feed::allowed_url(url, true) && lokalbot_core::access::is_loopback_url(url)
+            })
+            .and_then(|_| env(PUBLIC_KEY_ENV))
+            .and_then(|key| PublicKey::from_base64(&key).ok());
+        let public_key = match embedded_key.clone().or(local_key) {
+            Some(key) => key,
+            None => {
+                log::warn!("update client disabled: embedded public key is not configured");
+                return None;
+            }
+        };
         let mut updater = Self::new(
             platform,
             crate::feed_url(platform),
-            PublicKey::embedded(),
+            public_key,
             Version::current(),
             work_dir,
         );
@@ -526,7 +540,7 @@ mod tests {
         };
         let release = configure(false, &[]).unwrap();
         assert_eq!(release.feed_url(), crate::feed_url(PLATFORM));
-        assert_eq!(release.public_key, PublicKey::embedded());
+        assert_eq!(release.public_key, PublicKey::embedded().unwrap());
         assert!(!release.allow_loopback_http);
         assert!(configure(true, &[]).is_none());
         let other = key(OTHER_SEED).public_key().to_base64();
@@ -549,10 +563,10 @@ mod tests {
                 (PUBLIC_KEY_ENV, &other),
                 (CURRENT_VERSION_ENV, "0.9.0"),
             ],
-        )
-        .unwrap();
+        );
+        let remote = remote.unwrap();
         assert_eq!(remote.feed_url(), "https://example.com/linux-x86_64.json");
-        assert_eq!(remote.public_key, PublicKey::embedded());
+        assert_eq!(remote.public_key, PublicKey::embedded().unwrap());
         assert_eq!(remote.current(), Version::current());
         assert!(!remote.allow_loopback_http);
         let refused = configure(false, &[(FEED_URL_ENV, "http://example.com/feed.json")]).unwrap();

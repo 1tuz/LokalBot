@@ -103,6 +103,8 @@ struct TranscriptionModelStore {
                              remoteTranscriptionReady: Bool = false,
                              appleSpeechAssetInstalled: Bool = false) -> Bool {
         switch choice {
+        case .speechRuntime:
+            return true
         case .parakeetUltra:
             return AsrModels.modelsExist(
                 at: parakeetDirectory(.parakeetUltra, environment: environment),
@@ -171,6 +173,8 @@ struct TranscriptionModelStore {
                                          environment: Environment,
                                          graniteConfiguration: GraniteSpeechModelConfiguration) -> [URL] {
         switch choice {
+        case .speechRuntime:
+            []
         case .parakeetUltra:
             [parakeetDirectory(.parakeetUltra, environment: environment)]
         case .parakeetV3:
