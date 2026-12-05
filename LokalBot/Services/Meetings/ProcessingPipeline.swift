@@ -1042,16 +1042,19 @@ final class ProcessingPipeline: ObservableObject {
                 transcript = stock.transcript
             }
         }
-        let sanitization = TranscriptSanitizer.sanitize(transcript, prompt: prompt)
-        if sanitization.changed {
-            lokalbotLog(
-                "transcript cleanup track=\(trackName) changedSegments="
-                    + "\(sanitization.changedSegments) removedSegments="
-                    + "\(sanitization.removedSegments) removedWords="
-                    + "\(sanitization.removedWords) removedCharacters="
-                    + "\(sanitization.removedCharacters)")
+        if !(engine is SpeechRuntimeEngine) {
+            let sanitization = TranscriptSanitizer.sanitize(transcript, prompt: prompt)
+            if sanitization.changed {
+                lokalbotLog(
+                    "transcript cleanup track=\(trackName) changedSegments="
+                        + "\(sanitization.changedSegments) removedSegments="
+                        + "\(sanitization.removedSegments) removedWords="
+                        + "\(sanitization.removedWords) removedCharacters="
+                        + "\(sanitization.removedCharacters)")
+                transcript = sanitization.transcript
+            }
         }
-        let latin = SerbianLatinScript.latinTranscript(sanitization.transcript, language: language)
+        let latin = SerbianLatinScript.latinTranscript(transcript, language: language)
         if latin.changedSegments > 0 {
             lokalbotLog("transcript script track=\(trackName) latinSegments=\(latin.changedSegments)")
         }

@@ -4,6 +4,28 @@ import XCTest
 
 @MainActor
 final class ProcessingPipelineNoSpeechTests: XCTestCase {
+    func testSpeechRuntimeTrackSkipsLocalTranscriptSanitization() {
+        let echoedVocabulary = Transcript.Segment(
+            start: 0, end: 1, speaker: "them 1", text: "Mila Orion")
+        let transcript = Transcript(segments: [echoedVocabulary], engine: SpeechRuntimeEngine.shared.displayName)
+
+        let cleaned = ProcessingPipeline.cleanedTrack(
+            transcript, engine: SpeechRuntimeEngine.shared, language: nil, prompt: "Mila, Orion")
+
+        XCTAssertEqual(cleaned.segments.map(\.text), ["Mila Orion"])
+    }
+
+    func testOtherEnginesKeepLocalTranscriptSanitization() {
+        let echoedVocabulary = Transcript.Segment(
+            start: 0, end: 1, speaker: "them 1", text: "Mila Orion")
+        let transcript = Transcript(segments: [echoedVocabulary], engine: "Test engine")
+
+        let cleaned = ProcessingPipeline.cleanedTrack(
+            transcript, engine: TestTranscriptionEngine(), language: nil, prompt: "Mila, Orion")
+
+        XCTAssertTrue(cleaned.segments.isEmpty)
+    }
+
     func testSilentRecordingFinishesWithAnEmptyTranscript() async throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -54,5 +76,16 @@ final class ProcessingPipelineNoSpeechTests: XCTestCase {
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
         buffer.frameLength = frames
         try file.write(from: buffer)
+    }
+
+    private struct TestTranscriptionEngine: TranscriptionEngine {
+        var displayName: String { "Test engine" }
+        var supportsStreaming: Bool { false }
+
+        func prepare(progress: ModelPreparationProgressHandler?) async throws {}
+
+        func transcribe(audio: URL, language: String?) async throws -> Transcript {
+            Transcript(segments: [], engine: displayName)
+        }
     }
 }

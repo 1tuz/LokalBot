@@ -1,12 +1,55 @@
 import Foundation
 import os
 
+struct OpenAITranscriptionResponse: Decodable {
+    struct Word: Decodable {
+        let word: String?
+        let start: Double?
+        let end: Double?
+    }
+
+    let text: String?
+    let words: [Word]?
+    let audioMilliseconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case words
+        case audioMilliseconds = "audio_ms"
+    }
+
+    static func decode(from data: Data, contentType: String?) -> OpenAITranscriptionResponse? {
+        if let payload = try? JSONDecoder().decode(Self.self, from: data), payload.text != nil {
+            return payload
+        }
+        guard contentType?.lowercased().hasPrefix("text/plain") == true else { return nil }
+        return OpenAITranscriptionResponse(text: String(decoding: data, as: UTF8.self),
+                                           words: nil, audioMilliseconds: nil)
+    }
+}
+
 struct RemoteTranscriptionConfiguration: Hashable, Sendable {
     var baseURL: String
     var model: String
     var approvedOrigins: [String]
 
-    var trimmedModel: String { model.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var isSpeechRuntimeEndpoint: Bool {
+        let raw = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "http",
+              components.host?.lowercased() == "127.0.0.1",
+              components.port == 8477,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil else { return false }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        return path.isEmpty || path == "/v1" || path == "/v1/audio/transcriptions"
+    }
+
+    var trimmedModel: String {
+        let value = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty && isSpeechRuntimeEndpoint ? "parakeet-ultra" : value
+    }
 
     var isConfigured: Bool { !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -17,7 +60,9 @@ struct RemoteTranscriptionConfiguration: Hashable, Sendable {
               components.query == nil, components.fragment == nil else { return nil }
         var path = components.path
         while path.hasSuffix("/") { path.removeLast() }
-        if !path.hasSuffix("/audio/transcriptions"), !path.hasSuffix("/inference") {
+        if isSpeechRuntimeEndpoint {
+            path = "/v1/audio/transcriptions"
+        } else if !path.hasSuffix("/audio/transcriptions"), !path.hasSuffix("/inference") {
             path += "/audio/transcriptions"
         }
         components.path = path
@@ -120,6 +165,7 @@ enum RemoteTranscriptionError: LocalizedError, Equatable {
     case insecure(String)
     case approvalRequired(String)
     case noLongerSelected
+    case speechRuntimeTokenUnavailable
 
     var isConsentWithdrawn: Bool {
         switch self {
@@ -143,6 +189,8 @@ enum RemoteTranscriptionError: LocalizedError, Equatable {
             "Allow sending audio to \(origin) under Settings → Models → Transcribe before transcribing with it."
         case .noLongerSelected:
             "The transcription server is no longer the selected Transcribe model, so no more audio was sent to it."
+        case .speechRuntimeTokenUnavailable:
+            "Speech Runtime's API token was not found. Start Speech Runtime.app or enter an API key in Settings → Models → Transcribe."
         case .rejected(let status, let detail):
             Self.rejection(status: status, detail: detail)
         case .unreachable(let detail):
@@ -177,10 +225,14 @@ struct RemoteTranscriptionEngine: TranscriptionEngine, Sendable {
     static let maximumAttempts = 3
     static let requestTimeout: TimeInterval = 180
     static let sharedSession = InferenceURLSession.make(requestTimeout: requestTimeout, resourceTimeout: 600)
+    static let standardRuntimeTokenURL = SpeechRuntimeEngine.standardTokenURL
+    static let runtimeSession = makeRuntimeSession()
 
     let configuration: RemoteTranscriptionConfiguration
     let apiKey: @Sendable () -> String
     var session: URLSession = RemoteTranscriptionEngine.sharedSession
+    var speechRuntimeSession: URLSession = RemoteTranscriptionEngine.runtimeSession
+    var runtimeTokenURL: URL = RemoteTranscriptionEngine.standardRuntimeTokenURL
     var sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     var wordTimingRejections: WordTimingRejections = .shared
     var stillAllowed: @Sendable (URL) throws -> Void = { _ in }
@@ -197,6 +249,9 @@ struct RemoteTranscriptionEngine: TranscriptionEngine, Sendable {
 
     func prepare(progress: ModelPreparationProgressHandler?) async throws {
         _ = try configuration.validatedEndpoint()
+        if configuration.isSpeechRuntimeEndpoint {
+            _ = try requestAPIKey()
+        }
         guard let progress else { return }
         Task { @MainActor in progress(.init(fractionCompleted: 1, status: "Ready")) }
     }
@@ -223,12 +278,15 @@ struct RemoteTranscriptionEngine: TranscriptionEngine, Sendable {
                             windowing: Windowing, wordTimings: Bool) async throws -> WordTimedTranscript {
         let endpoint = try configuration.validatedEndpoint()
         try stillAllowed(endpoint)
-        let key = apiKey()
         let model = configuration.trimmedModel
         let hint = TranscriptionPrompt.normalized(prompt)
         let started = Date()
         let speech = try await SpeechActivity.shared.spans(in: url, maxSegmentSeconds: windowing.maxSeconds)
         let spans = Self.windows(in: speech, windowing)
+        guard !spans.isEmpty else {
+            return WordTimedTranscript(segments: [], engine: configuration.transcriptEngine)
+        }
+        let key = try requestAPIKey()
         let segments = try await Self.segments(
             in: url, spans: spans, maximumConcurrent: Self.maximumConcurrentRequests
         ) { wav in
@@ -303,7 +361,8 @@ struct RemoteTranscriptionEngine: TranscriptionEngine, Sendable {
                 language: language, prompt: prompt, wordTimings: wordTimings)
             let retryAfter: TimeInterval?
             do {
-                let (data, response) = try await session.data(for: request)
+                let requestSession = configuration.isSpeechRuntimeEndpoint ? speechRuntimeSession : session
+                let (data, response) = try await requestSession.data(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     throw RemoteTranscriptionError.invalidResponse
                 }
@@ -338,6 +397,27 @@ struct RemoteTranscriptionEngine: TranscriptionEngine, Sendable {
             lokalbotLog("remote-asr retry attempt=\(attempt + 1)/\(Self.maximumAttempts)")
             try await sleep(RemoteRetryPolicy.backoff(attempt: attempt - 1, retryAfter: retryAfter))
         }
+    }
+
+    func requestAPIKey() throws -> String {
+        let configuredKey = apiKey()
+        guard configuration.isSpeechRuntimeEndpoint,
+              configuredKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return configuredKey
+        }
+        guard let token = try? String(contentsOf: runtimeTokenURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+            throw RemoteTranscriptionError.speechRuntimeTokenUnavailable
+        }
+        return token
+    }
+
+    static func makeRuntimeSession(protocolClasses: [AnyClass]? = nil) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = 600
+        configuration.protocolClasses = protocolClasses
+        return URLSession(configuration: configuration, delegate: TranscriptionNoRedirects(), delegateQueue: nil)
     }
 
     static func makeRequest(endpoint: URL, apiKey: String, model: String, boundary: String,
@@ -384,30 +464,14 @@ struct RemoteTranscriptionEngine: TranscriptionEngine, Sendable {
         var words: [AlignedWordTiming]?
     }
 
-    private struct ResponseBody: Decodable {
-        struct Word: Decodable {
-            let word: String?
-            let start: Double?
-            let end: Double?
-        }
-
-        let text: String?
-        let words: [Word]?
-    }
-
     static func transcription(from data: Data, response: HTTPURLResponse) throws -> WindowTranscription {
-        if let payload = try? JSONDecoder().decode(ResponseBody.self, from: data),
-           let text = payload.text {
-            return WindowTranscription(text: text, words: payload.words.flatMap(timedWords))
-        }
         let contentType = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        if contentType.hasPrefix("text/plain") {
-            return WindowTranscription(text: String(decoding: data, as: UTF8.self))
-        }
-        throw RemoteTranscriptionError.invalidResponse
+        guard let payload = OpenAITranscriptionResponse.decode(from: data, contentType: contentType),
+              let text = payload.text else { throw RemoteTranscriptionError.invalidResponse }
+        return WindowTranscription(text: text, words: payload.words.flatMap(timedWords))
     }
 
-    private static func timedWords(_ words: [ResponseBody.Word]) -> [AlignedWordTiming]? {
+    private static func timedWords(_ words: [OpenAITranscriptionResponse.Word]) -> [AlignedWordTiming]? {
         var timed: [AlignedWordTiming] = []
         for word in words {
             let text = word.word?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

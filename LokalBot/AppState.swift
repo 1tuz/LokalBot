@@ -1245,7 +1245,7 @@ final class AppState: ObservableObject {
     private var navigationHandoffObserver: AnyCancellable?
     private var interactive = false
     var isInteractiveLaunch: Bool { interactive }
-    private var terminationCleanupTask: Task<Bool, Never>?
+    private var terminationCleanupTask: Task<Void, Never>?
     private var cotypingRuntimeTask: Task<Void, Never>?
     private var cotypingRuntimeTaskID: UUID?
     private var libraryLoadTask: Task<Void, Never>?
@@ -1754,12 +1754,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    func prepareForTermination() async -> Bool {
+    func finishTerminationAfterSavingRecording() async {
         if let terminationCleanupTask {
-            return await terminationCleanupTask.value
+            await terminationCleanupTask.value
+            return
         }
         let task = Task { @MainActor in
-            guard recording.prepareForTermination() else { return false }
             interactive = false
             settingsStore.flush()
             settingsControl.stop()
@@ -1811,12 +1811,9 @@ final class AppState: ObservableObject {
             await GraniteSpeechEngine.shared.shutdown()
             await QwenASREngine.accuracy.shutdown()
             await FileMediaEmbedderRuntime.shared.shutdown()
-            return true
         }
         terminationCleanupTask = task
-        let completed = await task.value
-        if !completed { terminationCleanupTask = nil }
-        return completed
+        await task.value
     }
 
     func recordingContext(for detectedApp: MeetingDetector.DetectedApp?) -> MeetingDetectionContext? {

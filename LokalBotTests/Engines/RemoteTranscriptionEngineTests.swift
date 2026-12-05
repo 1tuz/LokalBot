@@ -17,6 +17,168 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
                        "http://gpu-box.tail1234.ts.net:8080/audio/transcriptions")
     }
 
+    func testExactSpeechRuntimeBaseUsesVersionedPathAndDefaultModel() {
+        let runtimeBases = [
+            "http://127.0.0.1:8477",
+            "http://127.0.0.1:8477/v1",
+            "http://127.0.0.1:8477/v1/audio/transcriptions",
+        ]
+        for base in runtimeBases {
+            let runtime = configuration(base, model: " ")
+            XCTAssertTrue(runtime.isSpeechRuntimeEndpoint, base)
+            XCTAssertEqual(runtime.endpoint?.absoluteString, "http://127.0.0.1:8477/v1/audio/transcriptions", base)
+            XCTAssertEqual(runtime.trimmedModel, "parakeet-ultra", base)
+        }
+        let otherPort = configuration("http://127.0.0.1:8478", model: " ")
+
+        XCTAssertFalse(otherPort.isSpeechRuntimeEndpoint)
+        XCTAssertEqual(otherPort.endpoint?.absoluteString, "http://127.0.0.1:8478/audio/transcriptions")
+        XCTAssertEqual(otherPort.trimmedModel, "")
+        for lookalike in [
+            "http://localhost:8477",
+            "http://127.0.0.1:8478/v1",
+            "https://127.0.0.1:8477/v1",
+            "http://127.0.0.1:8477/audio/transcriptions",
+            "http://127.0.0.1:8477/v2",
+        ] {
+            XCTAssertFalse(configuration(lookalike).isSpeechRuntimeEndpoint, lookalike)
+        }
+    }
+
+    func testSpeechRuntimeTokenFallbackIsScopedAndExplicitKeyWins() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteSpeechRuntimeToken-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenURL = directory.appendingPathComponent("token")
+        try "runtime-token\n".write(to: tokenURL, atomically: true, encoding: .utf8)
+
+        let runtime = RemoteTranscriptionEngine(
+            configuration: configuration("http://127.0.0.1:8477", model: " "),
+            apiKey: { "" }, runtimeTokenURL: tokenURL)
+        let explicit = RemoteTranscriptionEngine(
+            configuration: configuration("http://127.0.0.1:8477", model: " "),
+            apiKey: { "explicit-key" }, runtimeTokenURL: tokenURL)
+        let otherPort = RemoteTranscriptionEngine(
+            configuration: configuration("http://127.0.0.1:8478", model: " "),
+            apiKey: { "" }, runtimeTokenURL: tokenURL)
+
+        XCTAssertEqual(try runtime.requestAPIKey(), "runtime-token")
+        XCTAssertEqual(try explicit.requestAPIKey(), "explicit-key")
+        XCTAssertEqual(try otherPort.requestAPIKey(), "")
+    }
+
+    func testMissingSpeechRuntimeTokenFailsWithActionableError() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteSpeechRuntimeMissingToken-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = RemoteTranscriptionEngine(
+            configuration: configuration("http://127.0.0.1:8477", model: ""),
+            apiKey: { "" }, runtimeTokenURL: directory.appendingPathComponent("missing-token"))
+
+        XCTAssertThrowsError(try engine.requestAPIKey()) {
+            XCTAssertEqual($0 as? RemoteTranscriptionError, .speechRuntimeTokenUnavailable)
+            XCTAssertTrue($0.localizedDescription.contains("Start Speech Runtime.app"))
+        }
+    }
+
+    func testPrepareChecksSpeechRuntimeToken() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteSpeechRuntimePrepareToken-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = RemoteTranscriptionEngine(
+            configuration: configuration("http://127.0.0.1:8477/v1", model: ""),
+            apiKey: { "" }, runtimeTokenURL: directory.appendingPathComponent("missing-token"))
+
+        do {
+            try await engine.prepare()
+            XCTFail("Expected missing Runtime token failure")
+        } catch {
+            XCTAssertEqual(error as? RemoteTranscriptionError, .speechRuntimeTokenUnavailable)
+        }
+    }
+
+    func testMissingSpeechRuntimeTokenFailsBeforeAudioUpload() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteSpeechRuntimeNoUpload-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenURL = directory.appendingPathComponent("missing-token")
+        let session = RemoteTranscriptionEngine.makeRuntimeSession(
+            protocolClasses: [RemoteTranscriptionURLProtocolStub.self])
+        defer { session.invalidateAndCancel() }
+        let engine = RemoteTranscriptionEngine(
+            configuration: configuration("http://127.0.0.1:8477", model: ""),
+            apiKey: { "" }, speechRuntimeSession: session, runtimeTokenURL: tokenURL)
+        let audioURL = try writeTrack(seconds: 1)
+        defer { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
+
+        do {
+            _ = try await engine.transcribe(audio: audioURL, language: nil, prompt: nil)
+            XCTFail("Expected missing Runtime token failure")
+        } catch {
+            XCTAssertEqual(error as? RemoteTranscriptionError, .speechRuntimeTokenUnavailable)
+        }
+        XCTAssertTrue(RemoteTranscriptionURLProtocolStub.requests.isEmpty)
+    }
+
+    func testSilentSpeechRuntimeAudioReturnsEmptyWithoutTokenOrUpload() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteSpeechRuntimeSilence-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = RemoteTranscriptionEngine.makeRuntimeSession(
+            protocolClasses: [RemoteTranscriptionURLProtocolStub.self])
+        defer { session.invalidateAndCancel() }
+        let engine = RemoteTranscriptionEngine(
+            configuration: configuration("http://127.0.0.1:8477/v1", model: ""),
+            apiKey: { "" }, speechRuntimeSession: session,
+            runtimeTokenURL: directory.appendingPathComponent("missing-token"))
+        let audioURL = try writeTrack(seconds: 1, sample: 0)
+        defer { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
+
+        let transcript = try await engine.transcribe(audio: audioURL, language: nil, prompt: nil)
+
+        XCTAssertTrue(transcript.segments.isEmpty)
+        XCTAssertTrue(RemoteTranscriptionURLProtocolStub.requests.isEmpty)
+    }
+
+    func testSpeechRuntimeTransportRejectsRedirects() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RemoteSpeechRuntimeRedirect-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenURL = directory.appendingPathComponent("token")
+        try "runtime-token".write(to: tokenURL, atomically: true, encoding: .utf8)
+        RemoteTranscriptionURLProtocolStub.enqueue(
+            status: 302, headers: ["Location": "http://127.0.0.1:8478/collect"], body: "")
+        let runtime = configuration("http://127.0.0.1:8477", model: "")
+        let session = RemoteTranscriptionEngine.makeRuntimeSession(
+            protocolClasses: [RemoteTranscriptionURLProtocolStub.self])
+        defer { session.invalidateAndCancel() }
+        let engine = RemoteTranscriptionEngine(
+            configuration: runtime, apiKey: { "" }, speechRuntimeSession: session,
+            runtimeTokenURL: tokenURL)
+
+        do {
+            _ = try await engine.upload(
+                OnnxTranscriptionEngine.wavData([0, 0]), endpoint: try runtime.validatedEndpoint(),
+                apiKey: try engine.requestAPIKey(), model: runtime.trimmedModel,
+                language: nil, prompt: nil)
+            XCTFail("The Runtime transport must reject redirects")
+        } catch {
+            XCTAssertEqual(RemoteTranscriptionURLProtocolStub.requests.count, 1)
+            XCTAssertEqual(RemoteTranscriptionURLProtocolStub.requests[0].value(forHTTPHeaderField: "Authorization"),
+                           "Bearer runtime-token")
+            let request = try XCTUnwrap(RemoteTranscriptionURLProtocolStub.requests.first)
+            XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:8477/v1/audio/transcriptions")
+            XCTAssertTrue(String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+                .contains("name=\"model\"\r\n\r\nparakeet-ultra\r\n"))
+        }
+    }
+
     func testFullEndpointURLsAreKept() {
         XCTAssertEqual(configuration("https://openrouter.ai/api/v1/audio/transcriptions").endpoint?.absoluteString,
                        "https://openrouter.ai/api/v1/audio/transcriptions")
@@ -269,6 +431,16 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
             from: Data("<html></html>".utf8), response: response(contentType: "text/html"))) {
             XCTAssertEqual($0 as? RemoteTranscriptionError, .invalidResponse)
         }
+    }
+
+    func testRemoteResponseDecoderAcceptsSpeechRuntimeExtensionsWithoutTimingTokens() throws {
+        let body = Data(#"{"text":"recognized","audio_ms":1000,"tokens":[{"text":"rec","start_ms":0}],"queue_ms":12}"#.utf8)
+
+        let reply = try RemoteTranscriptionEngine.transcription(
+            from: body, response: response(contentType: "application/json"))
+
+        XCTAssertEqual(reply.text, "recognized")
+        XCTAssertNil(reply.words)
     }
 
     func testErrorDetailReadsTheServerMessage() {
@@ -743,12 +915,12 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
             .map { String($0.prefix { $0 != "\"" }) }
     }
 
-    private func writeTrack(seconds: Int) throws -> URL {
+    private func writeTrack(seconds: Int, sample: Float = 0.1) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("lokalbot-remote-asr-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("track.wav")
-        try OnnxTranscriptionEngine.writeWav([Float](repeating: 0.1, count: seconds * 16_000), to: url)
+        try OnnxTranscriptionEngine.writeWav([Float](repeating: sample, count: seconds * 16_000), to: url)
         return url
     }
 }
@@ -834,6 +1006,11 @@ private final class RemoteTranscriptionURLProtocolStub: URLProtocol {
               let response = HTTPURLResponse(
                   url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: reply.headers) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        if (300..<400).contains(reply.status), let location = reply.headers["Location"],
+           let destination = URL(string: location, relativeTo: url)?.absoluteURL {
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: destination), redirectResponse: response)
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

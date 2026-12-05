@@ -1,6 +1,6 @@
 # LokalBot Privacy Policy
 
-Effective: November 9, 2026
+Effective: November 25, 2026
 
 LokalBot is a local-first application for macOS, with Windows and Linux in
 alpha. It has no LokalBot account, analytics service, advertising SDK, or
@@ -607,6 +607,16 @@ The app may make these outbound connections:
   is asked once more of the same server, with room for that reasoning.
   With OpenRouter, the provider data policy chosen for Think applies. The
   operator of that server controls its privacy terms.
+- **Speech Runtime:** When selected for Transcribe, LokalBot sends meeting
+  audio and imported recordings as 16 kHz mono WAV clips to Speech Runtime at
+  `127.0.0.1:8477`, using the token in the installed runtime's Application
+  Support folder. Live preview uses the same local service. LokalBot sends the
+  recognized text back to that service for normalization through its shared
+  dictionary, with conservative whitespace cleanup; it does not send the
+  meeting vocabulary as ASR hints. Each request contains at most two minutes
+  of audio. Temporary WAV files are private to the current user and removed
+  after each request. Speech Runtime manages its own model and data; LokalBot
+  does not unload the shared model or fall back to a cloud service.
 - **Optional transcription server:** Transcribe can use a speech-to-text
   server you choose in Settings → Models → Transcribe, such as OpenAI, Groq,
   OpenRouter, or whisper.cpp on another computer, instead of a model on this
@@ -633,7 +643,10 @@ The app may make these outbound connections:
   may redirect only within the approved origin. An API key you enter is kept
   in the Keychain and sent only to that server; if you enter none and the
   server's origin matches the Think OpenAI-compatible server, Think's key is
-  used. Once approved, recordings are transcribed automatically after each
+  used. For the exact local Speech Runtime address `127.0.0.1:8477`, a blank
+  key instead uses the installed Runtime token if no other key is available;
+  those requests never follow redirects. A blank model at that address uses
+  `parakeet-ultra`. Once approved, recordings are transcribed automatically after each
   meeting without a prompt each time. Revoking the approval in Settings →
   Models or Settings → Privacy & permissions, or choosing an on-device model,
   stops audio uploads; meetings then
