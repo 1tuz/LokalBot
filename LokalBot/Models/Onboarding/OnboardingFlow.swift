@@ -37,7 +37,8 @@ struct OnboardingAccess: Equatable, Sendable {
     var rows: [Row]
 
     static func permissions(for draft: CaptureSetupDraft) -> [AppPermission] {
-        var result: [AppPermission] = [.microphone]
+        var result: [AppPermission] = []
+        if draft.recordsDetectedCalls { result.append(.microphone) }
         if draft.dayMemory { result.append(.accessibility) }
         if draft.dayMemory && draft.contextMode.capturesPixels { result.append(.screenRecording) }
         return result
@@ -122,12 +123,13 @@ enum OnboardingLaunch: Equatable {
     case stayClosed(clearsResume: Bool)
 
     static func decision(finished: Bool, coreGranted: Bool,
-                         resume: OnboardingResumeState?, agentSetupPending: Bool) -> OnboardingLaunch {
+                         resume: OnboardingResumeState?, agentSetupPending: Bool,
+                         hasSavedSettings: Bool = true) -> OnboardingLaunch {
         if finished {
             guard let resume else { return .stayClosed(clearsResume: false) }
             return resume.reopensAfterRestart ? .open : .stayClosed(clearsResume: true)
         }
-        if coreGranted && resume == nil { return .markFinished }
+        if coreGranted && hasSavedSettings && resume == nil { return .markFinished }
         return agentSetupPending ? .stayClosed(clearsResume: false) : .open
     }
 }

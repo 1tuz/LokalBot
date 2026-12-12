@@ -3,9 +3,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 
 use chrono::{DateTime, Utc};
@@ -16,11 +17,51 @@ use lokalbot_core::{Library, Meeting, Settings};
 use uuid::Uuid;
 
 use crate::pipeline::Pipeline;
-use crate::{EngineEvent, RecordingSaved, RecordingUpdate, Shared};
+use crate::{Command, EngineEvent, RecordingSaved, RecordingUpdate, Shared};
+
+const SILENCE_QUIET_LIMIT: Duration = Duration::from_secs(15 * 60);
+const SILENCE_ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
+const SILENCE_MINIMUM_SOUND_SECONDS: f64 = 2.0;
+const SILENCE_LEVEL_THRESHOLD: f32 = 0.015;
+const SILENCE_TICK_SECONDS: f64 = 0.2;
+
+struct SilenceWatch {
+    last_activity: Instant,
+    sound_seconds: f64,
+    samples: std::collections::VecDeque<(Instant, f64)>,
+}
+
+impl SilenceWatch {
+    fn new(started: Instant) -> Self {
+        Self {
+            last_activity: started,
+            sound_seconds: 0.0,
+            samples: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn observe(&mut self, peak_level: f32, now: Instant) -> bool {
+        if peak_level >= SILENCE_LEVEL_THRESHOLD {
+            self.sound_seconds += SILENCE_TICK_SECONDS;
+        }
+        self.samples.push_back((now, self.sound_seconds));
+        let window_start = now.checked_sub(SILENCE_ACTIVITY_WINDOW).unwrap_or(now);
+        while self.samples.len() > 1 && self.samples[1].0 <= window_start {
+            self.samples.pop_front();
+        }
+        if let Some((_, oldest)) = self.samples.front()
+            && self.sound_seconds - oldest >= SILENCE_MINIMUM_SOUND_SECONDS
+        {
+            self.last_activity = now;
+        }
+        now.saturating_duration_since(self.last_activity) >= SILENCE_QUIET_LIMIT
+    }
+}
 
 pub struct Recording {
     shared: Arc<Shared>,
     pipeline: Pipeline,
+    commands: Option<Sender<Command>>,
     active: Arc<Mutex<Option<Active>>>,
     last_stopped_event: Mutex<Option<(String, DateTime<Utc>)>>,
     pending: Mutex<HashMap<Uuid, PendingFinalization>>,
@@ -40,8 +81,31 @@ struct Active {
     ticker_stop: Arc<AtomicBool>,
     ticker: Option<JoinHandle<()>>,
     automatic: bool,
+    call_id: Option<Uuid>,
     health: crate::capture_health::CaptureMonitor,
     system_app: Option<AppAudioTarget>,
+}
+
+fn start_authorized(shared: &Shared, call_id: Option<Uuid>, source: StartSource) -> bool {
+    if source == StartSource::User && call_id.is_none() {
+        return true;
+    }
+    let Some(call_id) = call_id else {
+        return false;
+    };
+    let mode = shared.settings().auto_record_mode;
+    shared.detected_call.lock().as_ref().is_some_and(|call| {
+        call.id == call_id
+            && call.current
+            && match source {
+                StartSource::Confirmed => mode != lokalbot_core::settings::AutoRecordMode::Manual,
+                StartSource::Detector | StartSource::CalendarHandoff => {
+                    crate::detector::start_mode(mode, &call.meeting)
+                        == lokalbot_core::settings::AutoRecordMode::Automatic
+                }
+                StartSource::User => false,
+            }
+    })
 }
 
 fn audio_target(meeting: &lokalbot_platform::DetectedMeeting) -> AppAudioTarget {
@@ -101,6 +165,7 @@ pub struct RecordingStart {
     pub app_name: Option<String>,
     pub calendar: Option<CalendarEvent>,
     pub source: StartSource,
+    pub call_id: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +173,7 @@ pub enum StartSource {
     #[default]
     User,
     Detector,
+    Confirmed,
     CalendarHandoff,
 }
 
@@ -116,11 +182,21 @@ impl Recording {
         Self {
             shared,
             pipeline,
+            commands: None,
             active: Arc::new(Mutex::new(None)),
             last_stopped_event: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             free_bytes: lokalbot_platform::disk::available_bytes,
         }
+    }
+
+    pub fn with_commands(mut self, commands: Sender<Command>) -> Self {
+        self.commands = Some(commands);
+        self
+    }
+
+    pub fn active_meeting_id(&self) -> Option<Uuid> {
+        self.active.lock().as_ref().map(|a| a.meeting.id)
     }
 
     pub fn start(&self, request: RecordingStart) {
@@ -152,6 +228,9 @@ impl Recording {
             }
         }
         let root = self.shared.library.paths().root();
+        if !start_authorized(&self.shared, request.call_id, request.source) {
+            return;
+        }
         if let Some(advisory) = recording_advisory((self.free_bytes)(root)) {
             log::warn!("not recording: low disk space");
             self.refuse(&advisory);
@@ -230,10 +309,15 @@ impl Recording {
             let active = self.active.clone();
             let shared = self.shared.clone();
             let stop = ticker_stop.clone();
+            let commands = self.commands.clone();
+            let watched_meeting_id = meeting.id;
             std::thread::Builder::new()
                 .name("lokalbot-recording-levels".into())
                 .spawn(move || {
+                    let mut silence_watch = SilenceWatch::new(Instant::now());
+                    let mut silence_stop_sent = false;
                     while !stop.load(Ordering::Relaxed) {
+                        let mut should_stop_for_silence = false;
                         if let Some(active) = active.lock().as_mut() {
                             let detected = shared.detected_meeting.lock().clone();
                             if let Some(detected) = &detected
@@ -248,6 +332,13 @@ impl Recording {
                             }
                             let levels = active.recorder.levels();
                             let status = active.recorder.status();
+                            if !silence_stop_sent
+                                && silence_watch
+                                    .observe(levels.mic.max(levels.system), Instant::now())
+                            {
+                                silence_stop_sent = true;
+                                should_stop_for_silence = true;
+                            }
                             shared.emit(EngineEvent::Recording(RecordingUpdate::Levels {
                                 mic: levels.mic,
                                 system: levels.system,
@@ -260,6 +351,10 @@ impl Recording {
                                         .map(|since| chrono::Utc::now() - since)
                                 }),
                             }));
+                        }
+                        if should_stop_for_silence && let Some(commands) = &commands {
+                            let _ = commands
+                                .send(Command::StopRecordingForInactivity(watched_meeting_id));
                         }
                         std::thread::sleep(Duration::from_millis(200));
                     }
@@ -286,6 +381,7 @@ impl Recording {
             ticker_stop,
             ticker: Some(ticker),
             automatic: request.source != StartSource::User,
+            call_id: request.call_id,
             health,
             system_app,
         });
@@ -304,8 +400,11 @@ impl Recording {
         self.finish(true);
     }
 
-    pub fn is_automatic(&self) -> bool {
-        self.active.lock().as_ref().is_some_and(|a| a.automatic)
+    pub fn follows_call(&self, call_id: Uuid) -> bool {
+        self.active
+            .lock()
+            .as_ref()
+            .is_some_and(|active| active.automatic && active.call_id == Some(call_id))
     }
 
     pub fn call_ended(&self) {
@@ -753,6 +852,84 @@ mod tests {
 
     fn manual_start() -> RecordingStart {
         RecordingStart::default()
+    }
+
+    fn published_call(id: Uuid, current: bool) -> crate::detector::DetectedCall {
+        crate::detector::DetectedCall {
+            id,
+            current,
+            meeting: lokalbot_platform::DetectedMeeting {
+                app_name: "Teams".into(),
+                process_name: "teams-for-linux".into(),
+                pid: 4,
+                audio_pid: 4,
+                meeting_url: None,
+                title_hint: None,
+                microphone_detected: false,
+                needs_confirmation: false,
+            },
+        }
+    }
+
+    #[test]
+    fn silence_still_ends_a_recording_after_fifteen_quiet_minutes() {
+        let start = Instant::now();
+        let mut quiet = SilenceWatch::new(start);
+        assert!(!quiet.observe(0.0, start + Duration::from_secs(15 * 60 - 1)));
+        assert!(quiet.observe(0.0, start + Duration::from_secs(15 * 60)));
+
+        let mut talking = SilenceWatch::new(start);
+        for second in 0..12 {
+            assert!(
+                !talking.observe(1.0, start + Duration::from_secs(second)),
+                "second {second}"
+            );
+        }
+        assert!(!talking.observe(0.0, start + Duration::from_secs(15 * 60)));
+        assert!(talking.observe(0.0, start + Duration::from_secs(15 * 60 + 12)));
+    }
+
+    #[test]
+    fn a_notification_for_a_call_that_has_ended_does_not_start() {
+        let mut harness = Harness::new(Settings::default());
+        harness.recording.free_bytes =
+            |_| panic!("a finished call reached the recording preflight");
+        let id = Uuid::new_v4();
+        *harness.shared.detected_call.lock() = Some(published_call(id, false));
+        harness.recording.start(RecordingStart {
+            source: StartSource::Confirmed,
+            call_id: Some(id),
+            ..Default::default()
+        });
+        *harness.shared.detected_call.lock() = Some(published_call(Uuid::new_v4(), true));
+        harness.recording.start(RecordingStart {
+            source: StartSource::Confirmed,
+            call_id: Some(id),
+            ..Default::default()
+        });
+        harness.recording.start(RecordingStart {
+            source: StartSource::Detector,
+            call_id: Some(id),
+            ..Default::default()
+        });
+        assert!(harness.library().list_meetings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn manual_mode_does_not_accept_the_detection_notification() {
+        let mut harness = Harness::new(Settings {
+            auto_record_mode: lokalbot_core::settings::AutoRecordMode::Manual,
+            ..Settings::default()
+        });
+        harness.recording.free_bytes = |_| panic!("manual mode reached the recording preflight");
+        let id = Uuid::new_v4();
+        *harness.shared.detected_call.lock() = Some(published_call(id, true));
+        harness.recording.start(RecordingStart {
+            source: StartSource::Confirmed,
+            call_id: Some(id),
+            ..Default::default()
+        });
+        assert!(harness.library().list_meetings().unwrap().is_empty());
     }
 
     #[test]

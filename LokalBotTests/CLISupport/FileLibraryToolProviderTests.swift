@@ -517,7 +517,7 @@ final class FileLibraryToolProviderTests: XCTestCase {
     }
 
     func testScreenToolsReturnOnlyOCRAndMetadata() async throws {
-        try screenGate.enable()
+        try screenGate.enable(profile: ScreenMemoryAccessProfile(scope: .recentWeek))
 
         let search = await provider.call(
             name: "search_screen",
@@ -575,7 +575,7 @@ final class FileLibraryToolProviderTests: XCTestCase {
     }
 
     func testTimelineContinuesAfterATimeAndSearchCountsRepeatedCapturesOnce() async throws {
-        try screenGate.enable()
+        try screenGate.enable(profile: ScreenMemoryAccessProfile(scope: .recentWeek))
         let repeated = ScreenMemorySearchHit(
             snapshotID: 7, capturedAt: screenReader.timestamp, app: "Safari",
             windowTitle: "Report", textSource: "ocr", snippet: "«revenue» grew")

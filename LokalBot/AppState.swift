@@ -220,6 +220,9 @@ final class AppState: ObservableObject {
             if settings.calendarDetectionEnabled != oldValue.calendarDetectionEnabled {
                 detector.calendarEnabled = settings.calendarDetectionEnabled
             }
+            if settings.useCalendarAgenda != oldValue.useCalendarAgenda {
+                calendar.invalidateCaches()
+            }
             if settings.requireCalendarForBrowser != oldValue.requireCalendarForBrowser {
                 detector.requireCalendarForBrowser = settings.requireCalendarForBrowser
             }
@@ -263,6 +266,11 @@ final class AppState: ObservableObject {
                     || settings.windowHandoffShortcut != oldValue.windowHandoffShortcut {
                     applyWindowHandoffSetting(replacing: oldValue.windowHandoffShortcut)
                 }
+                if settings.shadowEnabled != oldValue.shadowEnabled
+                    || settings.shadowShortcut != oldValue.shadowShortcut
+                    || settings.shadowTriggerMode != oldValue.shadowTriggerMode {
+                    applyShadowSetting()
+                }
                 if Self.dailyMemoryExportChanged(from: oldValue, to: settings) {
                     applyDailyMemoryExportSetting()
                 }
@@ -297,6 +305,7 @@ final class AppState: ObservableObject {
                 let approved = Set(settings.approvedRemoteInferenceOrigins)
                 if !Set(oldValue.approvedRemoteInferenceOrigins).isSubset(of: approved) {
                     agentSessions.remoteApprovalsDidChange()
+                    shadow.remoteApprovalsDidChange()
                 }
             }
         }
@@ -500,7 +509,8 @@ final class AppState: ObservableObject {
             curation: projectStore.curation,
             peopleCuration: peopleStore.curation,
             root: storage.rootURL,
-            activityDatabaseURL: activityStore.databaseURL))
+            activityDatabaseURL: activityStore.databaseURL,
+            evidenceEpoch: projectStore.currentEvidenceEpoch))
     }
 
     func writeProjectSummary(for project: ProjectProfile, automatic: Bool) {
@@ -631,7 +641,7 @@ final class AppState: ObservableObject {
         return meetings.first { $0.id == id }
     }
 
-    let storage = StorageManager()
+    let storage: StorageManager
     private(set) lazy var outcomeIndex = OutcomeIndex(
         storage: storage,
         mutateEvidence: { [weak self] meetings, mutation in
@@ -696,7 +706,9 @@ final class AppState: ObservableObject {
     }()
     private(set) lazy var selectionActions = SelectionActionsController(dependencies: .init(
         capture: { [weak self] in
-            await SelectionCapture.capture(excludedApps: self?.settings.excludedAppList ?? [])
+            await SelectionCapture.capture(
+                excludedApps: self?.settings.excludedAppList ?? [],
+                excludedDomains: self?.settings.excludedScreenDomainList ?? [])
         },
         makeEngine: { [weak self] in
             guard let self else { throw TextEngineError.unavailable("LokalBot is shutting down.") }
@@ -749,6 +761,67 @@ final class AppState: ObservableObject {
         },
         openPanel: { WindowAccess.shared.open("window-handoff") },
         closePanel: { WindowAccess.shared.close("window-handoff") }))
+    private(set) lazy var shadowMemoryTools = ShadowMemoryTools(
+        libraryTools: libraryTools,
+        meetings: { [weak self] in self?.meetings ?? [] },
+        settings: { [store = settingsStore] in store.current },
+        personalClaims: { [weak self] in self?.personalModel.usableClaims() ?? [] })
+    private lazy var shadowOverlay = ShadowOverlayController(settingsStore: settingsStore)
+    private(set) lazy var shadow: ShadowCoordinator = {
+        let coordinator = ShadowCoordinator(
+            storageRoot: storage.rootURL,
+            settingsStore: settingsStore,
+            dependencies: .init(
+                settings: { [store = settingsStore] in store.current },
+                canStart: { [weak self] in
+                    guard let self else { return false }
+                    return !self.recording.isRecording
+                        && !self.recording.isStarting
+                        && self.pendingRecordingStart == nil
+                        && !self.dictation.isStarting
+                        && !self.dictation.state.isWorking
+                },
+                capture: { excludedApps, excludedDomains in
+                    await ShadowCapturer.capture(
+                        excludedApps: excludedApps,
+                        excludedDomains: excludedDomains)
+                },
+                makeEngine: { [weak self] config in
+                    guard let self else { throw TextEngineError.unavailable("LokalBot is shutting down.") }
+                    return try await self.thinkExecution.makeTextEngine(
+                        config,
+                        priority: .interactive,
+                        purpose: "shadow mode",
+                        prefersVision: true)
+                },
+                tools: { [weak self] in self?.shadowMemoryTools },
+                transcribe: { [weak self] audioURL, config in
+                    guard let self else { throw TextEngineError.unavailable("LokalBot is shutting down.") }
+                    return try await self.transcribeShadowAudio(audioURL, config: config)
+                },
+                synthesizeSpeech: { text, config in
+                    try await KokoroSpeechEngine.shared.synthesize(.init(
+                        text: text,
+                        voice: config.speechVoice,
+                        speed: config.speechSpeed,
+                        outputURL: nil))
+                },
+                writeHandoffPackage: { [weak self] capture, brief in
+                    guard let self else { throw CocoaError(.fileWriteUnknown) }
+                    return try WindowHandoffPackage.write(capture, brief: brief, library: self.storage.rootURL)
+                },
+                deliverHandoff: { [weak self] package, target in
+                    guard let self else { return "LokalBot is shutting down." }
+                    return self.deliverWindowHandoff(package, to: target)
+                },
+                openMeeting: { [weak self] meetingID in
+                    self?.openMeeting(meetingID)
+                    WindowAccess.shared.open("main")
+                },
+                onError: { [weak self] message in self?.lastError = message }))
+        coordinator.attachOverlay(shadowOverlay)
+        return coordinator
+    }()
     private let dailyMemoryExportScheduler = DailyMemoryExportScheduler()
     private lazy var meetingNoteExport = MeetingNoteExportScheduler(
         canRun: { [weak self] in self?.pipeline.hasActiveWork == false })
@@ -768,6 +841,7 @@ final class AppState: ObservableObject {
                 && !self.recording.isStarting
                 && !self.dictation.isStarting
                 && !self.dictation.state.isWorking
+                && !self.shadow.phase.isBusy
                 && !cotypingGenerating
                 && !self.pipeline.hasActiveWork
         })
@@ -992,9 +1066,15 @@ final class AppState: ObservableObject {
             return !self.recording.isRecording
                 && !self.recording.isStarting
                 && self.pendingRecordingStart == nil
+                && !self.shadow.phase.isListening
         },
         onBusy: { [weak self] in
-            self?.lastError = "Stop the current meeting recording before starting dictation."
+            guard let self else { return }
+            if self.shadow.phase.isListening {
+                self.lastError = "Finish Shadow Mode before starting dictation."
+            } else {
+                self.lastError = "Stop the current meeting recording before starting dictation."
+            }
         },
         onError: { [weak self] message in
             self?.lastError = message
@@ -1143,6 +1223,9 @@ final class AppState: ObservableObject {
         },
         personalModel: personalModel,
         askMemoryEnabled: { [weak self] in self?.settings.askMemoryEnabled ?? false },
+        precomputedAnswer: { [weak self] query, meetingIDs in
+            self?.precomputedSampleAnswer(query: query, meetingIDs: meetingIDs)
+        },
         deferHistoryLoading: true)
 
     private var companionHost: CompanionHost?
@@ -1244,8 +1327,9 @@ final class AppState: ObservableObject {
     private var modelRolesObserver: AnyCancellable?
     private var navigationHandoffObserver: AnyCancellable?
     private var interactive = false
+    private var postOnboardingServicesStarted = false
     var isInteractiveLaunch: Bool { interactive }
-    private var terminationCleanupTask: Task<Void, Never>?
+    private var terminationCleanupTask: Task<Bool, Never>?
     private var cotypingRuntimeTask: Task<Void, Never>?
     private var cotypingRuntimeTaskID: UUID?
     private var libraryLoadTask: Task<Void, Never>?
@@ -1264,6 +1348,7 @@ final class AppState: ObservableObject {
     private lazy var searchIndexWorkQueue = SearchIndexWorkQueue(
         databaseURL: storage.rootURL.appendingPathComponent("lokalbotv3.sqlite"),
         rootURL: storage.rootURL)
+    private var searchIndexEnqueueTask: Task<Void, Never>?
 
     var isRecording: Bool { recording.isRecording }
     var currentMeeting: Meeting? { recording.currentMeeting }
@@ -1306,8 +1391,13 @@ final class AppState: ObservableObject {
         if settings.cotypingEnabled {
             cotyping.meetingRecordingStateChanged(active: active)
         }
-        if meetingRadar.meetingID != nil, meetingRadar.meetingID != recording.currentMeeting?.id {
-            Task { await meetingRadar.finish() }
+        if let radarMeetingID = meetingRadar.meetingID, radarMeetingID != recording.currentMeeting?.id {
+            Task {
+                await meetingRadar.finish()
+                if let finished = self.meetings.first(where: { $0.id == radarMeetingID }) {
+                    self.searchIndex.reindex(finished, storage: self.storage)
+                }
+            }
         }
         if active, let meeting = recording.currentMeeting {
             liveTranscriber.prepare(folder: meeting.folderURL(in: storage))
@@ -1330,7 +1420,8 @@ final class AppState: ObservableObject {
         WindowAccess.shared.open("main")
     }
 
-    init() {
+    init(storage: StorageManager = StorageManager()) {
+        self.storage = storage
         AppLog.bootstrap()
         settings = settingsStore.current
         AppAppearance.apply(textSize: settings.textSize)
@@ -1390,6 +1481,7 @@ final class AppState: ObservableObject {
         audioMonitorChangeForwarder = audioMonitor.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
+        calendar.includeAgenda = { [weak self] in self?.settings.useCalendarAgenda ?? false }
         calendarObserver = calendar.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -1431,7 +1523,25 @@ final class AppState: ObservableObject {
             self?.openAgent()
             WindowAccess.shared.open("main")
         }
-        applyTrackingSetting()
+        let hasSavedSettings = UserDefaults.standard.data(forKey: AppSettings.key) != nil
+        let resume = OnboardingResumeStore.live
+        let onboardingDecision = OnboardingLaunch.decision(
+            finished: UserDefaults.standard.bool(forKey: Self.onboardingShownKey),
+            coreGranted: PermissionManager.shared.allGranted,
+            resume: resume.load(for: settings),
+            agentSetupPending: agentSetup.pending != nil,
+            hasSavedSettings: hasSavedSettings)
+        let onboardingCompleted: Bool
+        switch onboardingDecision {
+        case .markFinished:
+            UserDefaults.standard.set(true, forKey: Self.onboardingShownKey)
+            onboardingCompleted = true
+        case .open:
+            onboardingCompleted = false
+        case .stayClosed(let clearsResume):
+            if clearsResume { resume.clear() }
+            onboardingCompleted = UserDefaults.standard.bool(forKey: Self.onboardingShownKey)
+        }
         detector.onMeetingStarted = { [weak self] context in
             guard let self else { return }
             self.recording.considerDetectedSource(context)
@@ -1499,12 +1609,9 @@ final class AppState: ObservableObject {
         detector.requireCalendarForBrowser = settings.requireCalendarForBrowser
         detector.detectOtherBrowserCalls = settings.detectOtherBrowserCalls
         detector.additionalCallBundleIDs = settings.additionalCallBundleIDs
-        audioMonitor.start()
         audioMonitorObserver = audioMonitor.$detectedProcess
             .compactMap { $0 }
             .sink { [weak self] process in self?.audioMonitorDetected(process) }
-        detector.start()
-        AppUpdateManager.shared.start()
         agentAccess.start()
         screenMemoryAccess.start()
         personalContextAccess.start()
@@ -1522,30 +1629,18 @@ final class AppState: ObservableObject {
         applyQuickRecallSetting()
         applySelectionActionsSetting()
         applyWindowHandoffSetting()
+        applyShadowSetting()
         applyDailyMemoryExportSetting()
         applyMeetingNoteExportSetting()
-        applyDayDigestSetting()
         applyMemoryRoutineSetting()
-        applyDreamingSetting()
         applyDictationLearningSetting()
-        applyHealthCheckSetting()
         if headlessCommand == nil, !Self.isUITesting { email.start() }
         bindBackgroundActivity()
-        let resume = OnboardingResumeStore.live
-        switch OnboardingLaunch.decision(
-            finished: UserDefaults.standard.bool(forKey: Self.onboardingShownKey),
-            coreGranted: PermissionManager.shared.allGranted,
-            resume: resume.load(for: settings),
-            agentSetupPending: agentSetup.pending != nil) {
-        case .markFinished:
-            UserDefaults.standard.set(true, forKey: Self.onboardingShownKey)
-        case .open:
+        if onboardingCompleted {
+            startPostOnboardingServices()
+        } else if onboardingDecision == .open {
             WindowAccess.shared.open("onboarding")
-        case .stayClosed(let clearsResume):
-            if clearsResume { resume.clear() }
         }
-        applyCodingAgentEvidenceSetting()
-        applyCodingAgentNotesSetting()
         dictation.applySettings()
         cotyping.applySettings()
         if settings.cotypingEnabled { scheduleCotypingPrewarm() }
@@ -1614,8 +1709,7 @@ final class AppState: ObservableObject {
     }
 
     private func reindexLibraryInBackground(_ meetings: [Meeting]) {
-        let worker = searchIndexWorkQueue
-        Task { await worker.enqueue(meetings) }
+        enqueueSearchIndex { await $0.enqueue(meetings) }
     }
 
     private var notesEmbeddingDebounce: [Meeting.ID: Task<Void, Never>] = [:]
@@ -1643,8 +1737,28 @@ final class AppState: ObservableObject {
     }
 
     private func reindexSearchInBackground(_ meeting: Meeting) {
+        enqueueSearchIndex { await $0.enqueue(meeting) }
+    }
+
+    private func enqueueSearchIndex(_ work: @escaping @Sendable (SearchIndexWorkQueue) async -> Void) {
         let worker = searchIndexWorkQueue
-        Task { await worker.enqueue(meeting) }
+        let previous = searchIndexEnqueueTask
+        searchIndexEnqueueTask = Task {
+            await previous?.value
+            await work(worker)
+        }
+    }
+
+    func finishSearchIndexingForTesting() async {
+        while let task = searchIndexEnqueueTask {
+            await task.value
+            if searchIndexEnqueueTask == task {
+                searchIndexEnqueueTask = nil
+                break
+            }
+        }
+        await searchIndexWorkQueue.waitUntilIdle()
+        await searchIndexWorkQueue.stop()
     }
 
     private func reindexEmbeddingLibraryInBackground(_ meetings: [Meeting]) {
@@ -1754,12 +1868,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    func finishTerminationAfterSavingRecording() async {
+    func prepareForTermination() async -> Bool {
         if let terminationCleanupTask {
-            await terminationCleanupTask.value
-            return
+            return await terminationCleanupTask.value
         }
         let task = Task { @MainActor in
+            guard recording.prepareForTermination() else { return false }
             interactive = false
             settingsStore.flush()
             settingsControl.stop()
@@ -1790,6 +1904,7 @@ final class AppState: ObservableObject {
             selectionActions.stop()
             windowHandoffHotKey.stop()
             windowHandoff.stop()
+            shadow.stop()
             dailyMemoryExportScheduler.stop()
             meetingNoteExport.stop()
             memoryRoutines.stop()
@@ -1810,10 +1925,14 @@ final class AppState: ObservableObject {
             await LlamaServer.cotyping.stop()
             await GraniteSpeechEngine.shared.shutdown()
             await QwenASREngine.accuracy.shutdown()
+            await QwenASREngine.compact.shutdown()
             await FileMediaEmbedderRuntime.shared.shutdown()
+            return true
         }
         terminationCleanupTask = task
-        await task.value
+        let completed = await task.value
+        if !completed { terminationCleanupTask = nil }
+        return completed
     }
 
     func recordingContext(for detectedApp: MeetingDetector.DetectedApp?) -> MeetingDetectionContext? {
@@ -2011,6 +2130,25 @@ final class AppState: ObservableObject {
             return
         }
         let recording = SampleMeeting.recording(for: settings.appLanguage.localizationIdentifier())
+        let usePrecomputed = !modelRoles.snapshot.meetingReady
+        if usePrecomputed {
+            do {
+                let meeting = try SampleMeeting.hydratePrecomputed(
+                    recording: recording, storage: storage)
+                meetings.append(meeting)
+                meetings.sort { $0.startedAt > $1.startedAt }
+                selectedMeetingIDs = [meeting.id]
+                navSection = .meetings
+                outcomeIndex.refresh(meeting: meeting)
+                reindexSearchInBackground(meeting)
+                lokalbotLog("sample meeting hydrated precomputed meeting=\(meeting.id)")
+                return
+            } catch {
+                lokalbotLog("sample meeting precomputed hydration failed: \(error.localizedDescription)")
+                lastError = error.localizedDescription
+                return
+            }
+        }
         guard !importingRecordings.contains(recording.title) else { return }
         guard let url = SampleMeeting.audioURL(for: recording) else {
             lastError = "The sample meeting is missing from this copy of LokalBot."
@@ -2321,6 +2459,7 @@ final class AppState: ObservableObject {
                          comparisonWindowDays: activityOnly ? 1 : DreamCompiler.comparisonWindowDays,
                          activityOnly: activityOnly)
         if !meetingIDs.isEmpty { personalModel.retractIfLoaded() }
+        if navSection == .projects || navSection == .people { refreshConnections() }
         companionHost?.evidenceChanged(days: days, meetingIDs: meetingIDs)
     }
 
@@ -2350,10 +2489,16 @@ final class AppState: ObservableObject {
         if settings.cotypingUseMeetingMemory || settings.cotypingUseScreenMemory { cotyping.invalidateMemoryContext() }
         defer { primaryEvidenceDidChange(on: days) }
         purgeDigestSegmentAnswers(for: days)
-        return try dreamStore.withScreenEvidenceMutation(on: days) {
-            if change == .removal { try dayDigest.retractGeneratedJournals(for: days) }
+        let result = try dreamStore.withScreenEvidenceMutation(on: days) {
+            if change == .removal {
+                try dayDigest.retractGeneratedJournals(for: days)
+                let calendar = Calendar.current
+                try projectStore.withdrawSummariesOrThrow(
+                    citingDays: Set(days.map { DreamDay.key(for: $0, calendar: calendar) }))
+            }
             return try mutation()
         }
+        return result
     }
 
     func withScheduledRetention<T>(on days: [Date], _ mutation: () throws -> T) throws -> T {
@@ -2369,16 +2514,21 @@ final class AppState: ObservableObject {
         companionHost?.evidenceChanged(days: days, meetingIDs: [])
     }
 
-    private func withPrimaryEvidenceChange<T>(for meetings: [Meeting], _ change: EvidenceChange,
-                                              _ mutation: () throws -> T) throws -> T {
+    func withPrimaryEvidenceChange<T>(for meetings: [Meeting], _ change: EvidenceChange,
+                                      _ mutation: () throws -> T) throws -> T {
         if settings.cotypingUseMeetingMemory || settings.cotypingUseScreenMemory { cotyping.invalidateMemoryContext() }
         defer { primaryEvidenceDidChange(for: meetings) }
         purgeDigestSegmentAnswers(for: meetings.map(\.startedAt))
         let result = try dreamStore.withMeetingEvidenceMutation(for: meetings) {
-            if change == .removal { try dayDigest.retractGeneratedJournals(for: meetings.map(\.startedAt)) }
+            if change == .removal {
+                try dayDigest.retractGeneratedJournals(for: meetings.map(\.startedAt))
+                let calendar = Calendar.current
+                try projectStore.withdrawSummariesOrThrow(
+                    citing: Set(meetings.map(\.id)),
+                    citingDays: Set(meetings.map { DreamDay.key(for: $0.startedAt, calendar: calendar) }))
+            }
             return try mutation()
         }
-        if change == .removal { projectStore.withdrawSummaries(citing: Set(meetings.map(\.id))) }
         return result
     }
 
@@ -2395,6 +2545,7 @@ final class AppState: ObservableObject {
         }
         memoryRoutines.reconsiderEvidence()
         companionHost?.dayDigestChanged(day)
+        if navSection == .projects { refreshConnections() }
         guard calendar.startOfDay(for: day) < calendar.startOfDay(for: Date()) else { return }
         invalidateDreams(affectedDays: [day], comparisonWindowDays: 1, activityOnly: true,
                          sourceDayKeys: [DreamDay.key(for: day, calendar: calendar)])
@@ -2463,6 +2614,7 @@ final class AppState: ObservableObject {
 
     func setShortcutRecording(_ recording: Bool) {
         dictation.setShortcutRecording(recording)
+        shadow.setShortcutRecording(recording)
         guard interactive else { return }
         quickRecallHotKey.isSuspended = recording
         selectionActionsHotKey.isSuspended = recording
@@ -2471,6 +2623,7 @@ final class AppState: ObservableObject {
             applyQuickRecallSetting()
             applySelectionActionsSetting()
             applyWindowHandoffSetting()
+            applyShadowSetting()
         }
     }
 
@@ -2565,11 +2718,26 @@ final class AppState: ObservableObject {
         if opensSampleMeeting { openSampleMeetingWhenReady() }
     }
 
+    private func startPostOnboardingServices() {
+        guard !postOnboardingServicesStarted else { return }
+        postOnboardingServicesStarted = true
+        applyTrackingSetting()
+        audioMonitor.start()
+        detector.start()
+        AppUpdateManager.shared.start()
+        applyDayDigestSetting()
+        applyDreamingSetting()
+        applyHealthCheckSetting()
+        applyCodingAgentEvidenceSetting()
+        applyCodingAgentNotesSetting()
+    }
+
     func markSetupFinished() {
-        let firstFinish = !UserDefaults.standard.bool(forKey: Self.onboardingShownKey)
         UserDefaults.standard.set(true, forKey: Self.onboardingShownKey)
         if !UITestRuntime.isUnitTesting { OnboardingResumeStore.live.clear() }
-        if firstFinish && interactive { applyCodingAgentEvidenceSetting() }
+        if interactive {
+            startPostOnboardingServices()
+        }
     }
 
     private func codingAgentEvidenceDidChange(on days: [Date]) {
@@ -2600,6 +2768,14 @@ final class AppState: ObservableObject {
                 hour: snapshot.dayDigestHour),
             canRun: { [weak self] in
                 guard let self, self.libraryReady, self.settings.allowsAutomaticMainInference else { return false }
+                if !self.settings.usesRemoteMainLLM {
+                    if PowerSourceMonitor.currentlyOnBattery()
+                        || ProcessInfo.processInfo.isLowPowerModeEnabled
+                        || ProcessInfo.processInfo.thermalState == .serious
+                        || ProcessInfo.processInfo.thermalState == .critical {
+                        return false
+                    }
+                }
                 guard ModelReadinessSnapshot.thinkReady(self.settings, storage: self.storage)
                 else { return false }
                 let cotypingGenerating: Bool
@@ -3100,7 +3276,7 @@ final class AppState: ObservableObject {
     func openSearchHit(_ hit: SearchIndex.Hit) {
         openMeeting(
             hit.meetingID,
-            seek: hit.kind == .segment ? hit.start : nil)
+            seek: (hit.kind == .segment || hit.kind == .radar) ? hit.start : nil)
     }
 
     func openScreenSnapshot(_ snapshotID: Int64) {

@@ -1,4 +1,8 @@
 import Combine
+import CoreGraphics
+import CoreText
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import LokalBot
 
@@ -6,10 +10,25 @@ import XCTest
 private final class StubAnswerEnvironment: LiveAnswerEnvironment {
     var contextItems: [LiveAnswerContext] = []
     var placeList: [LiveAnswerPlace] = []
+    var specs: [ChatToolSpec] = []
+    var toolOutputs: [String: LiveAnswerToolOutput] = [:]
+    var captures: [Int64: RadarScreenCapture] = [:]
     func context(for question: String, meeting: LiveAnswerMeeting) async -> [LiveAnswerContext] { contextItems }
     func places() async -> [LiveAnswerPlace] { placeList }
-    var libraryToolSpecs: [ChatToolSpec] { [] }
-    func runLibraryTool(_ call: ChatToolCall) async -> LiveAnswerToolOutput { .message("none") }
+    var libraryToolSpecs: [ChatToolSpec] { specs }
+    func runLibraryTool(_ call: ChatToolCall) async -> LiveAnswerToolOutput {
+        toolOutputs[call.name] ?? .message("none")
+    }
+    func screenCapture(id: Int64) async -> RadarScreenCapture? { captures[id] }
+}
+
+@MainActor
+private final class CountingScreenSource: RadarScreenSource {
+    var calls = 0
+    func captures(for question: String, before: Date, limit: Int) async -> [RadarScreenCapture] {
+        calls += 1
+        return []
+    }
 }
 
 @MainActor
@@ -138,7 +157,8 @@ final class LiveAnswersTests: XCTestCase {
         let place = try await makeRepository()
         let repo = place.url
         let withheld = [".env", ".npmrc", ".github/workflows/ci.yml", "node_modules/pkg/index.js",
-                        "Sources/node_modules/pkg/index.js", "keys/id_rsa", "keys/server.PEM"]
+                        "Sources/node_modules/pkg/index.js", "keys/id_rsa", "keys/server.PEM",
+                        "config/credentials.json"]
         for path in withheld {
             let url = repo.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -146,7 +166,9 @@ final class LiveAnswersTests: XCTestCase {
         }
         try FileManager.default.createSymbolicLink(
             atPath: repo.appendingPathComponent("Settings.swift").path, withDestinationPath: ".env")
-        _ = try await LiveAnswerTools.git(["add", "-f", "--"] + withheld + ["Settings.swift"], in: repo)
+        try "let tokenLine = \"API_KEY=supersecretvalue123\"\n".write(
+            to: repo.appendingPathComponent("Config.swift"), atomically: true, encoding: .utf8)
+        _ = try await LiveAnswerTools.git(["add", "-f", "--"] + withheld + ["Settings.swift", "Config.swift"], in: repo)
         _ = try await LiveAnswerTools.git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
                                            "commit", "-q", "-m", "Track files the tools must not read"], in: repo)
 
@@ -159,6 +181,9 @@ final class LiveAnswersTests: XCTestCase {
             XCTAssertNil(read.kind, "\(path) is never read")
             XCTAssertFalse(read.text.contains("withheld"), read.text)
         }
+        let redacted = try await LiveAnswerTools.readFile("Config.swift", from: 1, to: 3, in: place)
+        XCTAssertFalse(redacted.text.contains("supersecretvalue123"))
+        XCTAssertTrue(redacted.text.contains("[REDACTED]"))
         let tracked = try await LiveAnswerTools.readFile("Panel.swift", from: 1, to: 3, in: place)
         XCTAssertTrue(tracked.text.contains("let hiddenFromSharing = true"))
     }
@@ -352,5 +377,214 @@ final class LiveAnswersTests: XCTestCase {
         XCTAssertEqual(radar.items.count, 2)
         XCTAssertEqual(radar.spotlightID, questionID, "a fresh answer stays in the spotlight over the next commitment")
         await radar.finish()
+    }
+
+    func testScreenLinesParserExtractsSnapshotIDAndWindowTitle() {
+        let output = """
+        Screen-text matches (from on-device screen captures):
+        - [screen:42] [Safari · Growth dashboard] Oct 29, 2026: Trial to paid, September 4.1%
+        - [screen:77] [Notion] Oct 28, 2026: Launch Monday, November 3
+        """
+        let lines = AppLiveAnswerEnvironment.screenLines(from: output)
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(lines[0].snapshotID, 42)
+        XCTAssertEqual(lines[0].title, "Safari · Growth dashboard")
+        XCTAssertEqual(lines[1].snapshotID, 77)
+        XCTAssertEqual(lines[1].title, "Notion")
+    }
+
+    @MainActor
+    func testUnifiedPipelineRunsOnlyLiveAnswersAndAttachesScreenThumbnail() async throws {
+        var settings = AppSettings()
+        settings.liveRadarEnabled = true
+        settings.liveAnswersEnabled = true
+        settings.museScreenAnswersEnabled = true
+
+        let image = try makeScreenDashboardPNG()
+        let screenText = "- [screen:42] [Safari · Growth dashboard] Oct 29, 2026: Trial to paid, September 4.1%"
+        let environment = StubAnswerEnvironment()
+        environment.specs = MeetingChatTools.baseSpecs.filter { $0.name == "search_screen" }
+        environment.toolOutputs["search_screen"] = LiveAnswerToolOutput(
+            text: screenText, kind: .screen, title: "What you saw on screen",
+            lines: AppLiveAnswerEnvironment.screenLines(from: screenText), snapshotID: 42)
+        environment.captures[42] = RadarScreenCapture(
+            snapshotID: 42, capturedAt: Date(), app: "Safari", windowTitle: "Growth dashboard",
+            imageData: { image })
+
+        let separateScreenSource = CountingScreenSource()
+        let feed = StillFeed()
+        var answerTurn = 0
+        let radar = MeetingRadar(
+            transcriber: feed, evidenceSource: NoEvidence(), screenSource: separateScreenSource,
+            answerEnvironment: environment,
+            answerCall: { _, _, _ in
+                answerTurn += 1
+                if answerTurn == 1 {
+                    return toolReply("search_screen", ["query": "trial to paid conversion"])
+                }
+                return toolReply("answer", [
+                    "text": "4.1% in September.",
+                    "sources": [["id": "R1", "quote": "Trial to paid, September 4.1%"]],
+                ], id: "call_2")
+            },
+            settings: { settings },
+            call: { _, _, _ in
+                let items: [[String: String]] = [["kind": "question", "text": "What was trial-to-paid conversion?",
+                                                  "owner": "", "due": "", "line": "L1",
+                                                  "quote": "What was trial-to-paid conversion?", "evidence": ""]]
+                let content = (try? JSONSerialization.data(withJSONObject: ["items": items, "answered": [String]()]))
+                    .map { String(decoding: $0, as: UTF8.self) } ?? ""
+                return MuseChatClient.Reply(content: content, toolCalls: [], usage: .init(), finishReason: "stop")
+            },
+            availability: { _ in nil },
+            timing: .init(minimumInterval: .seconds(60), turnInterval: .milliseconds(1), idlePoll: .milliseconds(5)))
+
+        radar.start(meeting: Meeting(id: UUID(), title: "Sync", appName: "Meet", startedAt: Date(), relativePath: "m"),
+                    folder: folder)
+        feed.subject.send([.init(time: 4, speaker: "them", text: "What was trial-to-paid conversion?")])
+        let deadline = Date().addingTimeInterval(10)
+        while radar.items.first?.answer == nil, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        await radar.finish()
+
+        XCTAssertEqual(separateScreenSource.calls, 0, "live answers handles screen search in one loop without racing screen answers")
+        XCTAssertNil(radar.items.first?.screenAnswer)
+        let source = try XCTUnwrap(radar.items.first?.answer?.sources.first)
+        XCTAssertEqual(source.kind, .screen)
+        XCTAssertEqual(source.snapshotID, 42)
+        XCTAssertEqual(source.title, "Safari · Growth dashboard")
+        let cropPath = try XCTUnwrap(source.image)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent(cropPath).path))
+    }
+
+    @MainActor
+    func testManualLookupAnswersAnUnansweredQuestionOnDemand() async throws {
+        var settings = AppSettings()
+        settings.liveRadarEnabled = true
+        settings.liveAnswersEnabled = true
+        let environment = StubAnswerEnvironment()
+        environment.contextItems = [LiveAnswerContext(kind: .project, title: "Pricing",
+                                                      text: "Team plan is $12 per seat.")]
+        let feed = StillFeed()
+        var attempts = 0
+        let radar = MeetingRadar(
+            transcriber: feed, evidenceSource: NoEvidence(), answerEnvironment: environment,
+            answerCall: { _, _, _ in
+                attempts += 1
+                if attempts == 1 {
+                    return toolReply("no_answer", ["reason": "not ready"])
+                }
+                return toolReply("answer", [
+                    "text": "$12 per seat.",
+                    "sources": [["id": "C1", "quote": "Team plan is $12 per seat."]],
+                ], id: "call_2")
+            },
+            settings: { settings },
+            call: { _, _, _ in
+                let items: [[String: String]] = [["kind": "question", "text": "What is the Team plan price?",
+                                                  "owner": "", "due": "", "line": "L1",
+                                                  "quote": "What is the Team plan price?", "evidence": ""]]
+                let content = (try? JSONSerialization.data(withJSONObject: ["items": items, "answered": [String]()]))
+                    .map { String(decoding: $0, as: UTF8.self) } ?? ""
+                return MuseChatClient.Reply(content: content, toolCalls: [], usage: .init(), finishReason: "stop")
+            },
+            availability: { _ in nil },
+            timing: .init(minimumInterval: .seconds(60), turnInterval: .milliseconds(1), idlePoll: .milliseconds(5)))
+
+        radar.start(meeting: Meeting(id: UUID(), title: "Sync", appName: "Meet", startedAt: Date(), relativePath: "m"),
+                    folder: folder)
+        feed.subject.send([.init(time: 4, speaker: "them", text: "What is the Team plan price?")])
+        var deadline = Date().addingTimeInterval(5)
+        while attempts < 1 || radar.isLookingUp("r1"), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(radar.items.first?.answer)
+
+        let questionID = try XCTUnwrap(radar.items.first?.id)
+        radar.lookupAnswer(for: questionID)
+        deadline = Date().addingTimeInterval(5)
+        while radar.items.first?.answer == nil, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(radar.items.first?.answer?.text, "$12 per seat.")
+        await radar.finish()
+    }
+
+    private func makeScreenDashboardPNG() throws -> Data {
+        let width = 1_200, height = 500
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 32, nil)
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: "Trial to paid, September 4.1%", attributes: [.font: font]))
+        context.textPosition = CGPoint(x: 60, y: 240)
+        CTLineDraw(line, context)
+        let image = try XCTUnwrap(context.makeImage())
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
+    }
+
+    func testIsReadableBlocksSymlinkToSecretWhileAllowingOrdinaryAlias() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("live-answer-symlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let secret = dir.appendingPathComponent("credentials.json")
+        let plain = dir.appendingPathComponent("readme.md")
+        try Data("{\"token\":\"secret\"}".utf8).write(to: secret)
+        try Data("hello".utf8).write(to: plain)
+        let secretAlias = dir.appendingPathComponent("notes.md")
+        let plainAlias = dir.appendingPathComponent("guide.md")
+        try FileManager.default.createSymbolicLink(at: secretAlias, withDestinationURL: secret)
+        try FileManager.default.createSymbolicLink(at: plainAlias, withDestinationURL: plain)
+
+        let place = LiveAnswerPlace(name: "Docs", url: dir, isRepository: false, gitHub: nil)
+        XCTAssertFalse(LiveAnswerTools.isReadable(secretAlias, places: [place]))
+        XCTAssertTrue(LiveAnswerTools.isReadable(plainAlias, places: [place]))
+    }
+
+    func testReadFileRedactsMultilinePrivateKeysPreservingLineNumbers() async throws {
+        let place = try await makeRepository()
+        let configURL = place.url.appendingPathComponent("Config.swift")
+        let content = [
+            "let host = \"example.com\"",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEAnotearealkeybodyline1",
+            "MIIEowIBAAKCAQEAnotearealkeybodyline2",
+            "-----END RSA PRIVATE KEY-----",
+            "let port = 443",
+        ].joined(separator: "\n")
+        try Data(content.utf8).write(to: configURL)
+        let add = Process()
+        add.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        add.currentDirectoryURL = place.url
+        add.arguments = ["add", "Config.swift"]
+        try add.run()
+        add.waitUntilExit()
+
+        let output = try await LiveAnswerTools.readFile("Config.swift", from: 2, to: 6, in: place)
+        XCTAssertFalse(output.text.contains("notearealkeybody"))
+        XCTAssertTrue(output.text.contains("[REDACTED_PRIVATE_KEY]"))
+        XCTAssertTrue(output.text.contains("    6| let port = 443"), output.text)
+    }
+
+    func testReadDocumentConvertsExtensionlessSymlinkUsingResolvedExtension() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("live-answer-doc-symlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let target = dir.appendingPathComponent("brief.html")
+        try Data("<html><body><h1>Migration Brief</h1><p>Launch on Monday</p></body></html>".utf8).write(to: target)
+        let alias = dir.appendingPathComponent("brief")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: target)
+
+        let place = LiveAnswerPlace(name: "Docs", url: dir, isRepository: false, gitHub: nil)
+        let output = try await LiveAnswerTools.readDocument("Docs/brief", query: "Launch", places: [place])
+        XCTAssertTrue(output.text.contains("Docs/brief"), output.text)
+        XCTAssertTrue(output.text.contains("Launch on Monday"), output.text)
+        XCTAssertFalse(output.text.contains("<h1>"), output.text)
     }
 }

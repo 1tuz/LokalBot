@@ -156,6 +156,7 @@ struct AppSettings: Codable, Equatable {
     var requireCalendarForBrowser: Bool = false
 
     var menuBarOnly: Bool = true
+    var unifiedInferenceEnabled: Bool = false
     var appTheme: AppTheme = .system
     var appLanguage: AppLanguage = .system
     var textSize: AppTextSize = .standard
@@ -266,6 +267,7 @@ struct AppSettings: Codable, Equatable {
     var dictationMicrophoneID: String = ""
     var dictationLivePreview: Bool = true
     var dictationRetainAudio: Bool = false
+    var dictationPauseMedia: Bool = true
     var dictationCompositionBuiltInModelID: String = ""
 
     var trackingEnabled: Bool = true
@@ -297,6 +299,11 @@ struct AppSettings: Codable, Equatable {
     var selectionActionsShortcut: DictationShortcut = .selectionActionsDefault
     var windowHandoffEnabled: Bool = false
     var windowHandoffShortcut: DictationShortcut = .windowHandoffDefault
+    var shadowEnabled: Bool = false
+    var shadowShortcut: DictationShortcut = .shadowDefault
+    var shadowTriggerMode: DictationTriggerMode = .pushToTalk
+    var shadowSpeakReplies: Bool = true
+    var shadowAllowMemoryTools: Bool = false
 
     var dayDigestAutoEnabled: Bool = true
     var dayDigestHour: Int = 18
@@ -350,6 +357,7 @@ struct AppSettings: Codable, Equatable {
     var meetingNoteExportFolder: String = ""
     var meetingNoteExportFormat: DailyMemoryExportFormat = .markdown
     var meetingNoteExportIncludesTranscript: Bool = true
+    var includeRecapAttribution: Bool = false
 
     var dreamingEnabled: Bool = true
     var dreamingHour: Int = 4
@@ -359,10 +367,10 @@ struct AppSettings: Codable, Equatable {
     var companionShareTranscripts: Bool = true
     var companionShareDigests: Bool = true
     var companionShareTimeline: Bool = true
-    var companionShareWindowTitles: Bool = true
+    var companionShareWindowTitles: Bool = false
     var companionSharePeople: Bool = true
     var companionShareProjects: Bool = true
-    var companionHistory: CompanionHistoryWindow = .all
+    var companionHistory: CompanionHistoryWindow = .days90
     var companionAnswersQuestions: Bool = true
     var companionAcceptsRecordings: Bool = true
     var companionPort: Int = CompanionSharing.defaultPort
@@ -385,7 +393,7 @@ struct AppSettings: Codable, Equatable {
     var enabledMemoryRoutines: [MemoryRoutineKind] = MemoryRoutineKind.allCases
     var memoryRoutineHour: Int = 8
     var memoryRoutineWeekday: Int = 6
-    var excludedApps: String = "1Password, Keychain Access, Bitwarden, KeePassXC"
+    var excludedApps: String = "1Password, Passwords, Keychain Access, Bitwarden, KeePassXC, Proton Pass, Dashlane"
     var excludedAppList: [String] {
         excludedApps.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -506,6 +514,7 @@ struct AppSettings: Codable, Equatable {
     var multiSpeakerDiarization: Bool = true
     var diarizationModel: DiarizationModel = .nemotron3
     var microphoneIsUser: Bool = true
+    var rememberSpeakerVoices: Bool = true
 
     var cotypingEnabled: Bool = false
     var cotypingUserName: String = ""
@@ -515,23 +524,23 @@ struct AppSettings: Codable, Equatable {
     var cotypingDebounceMs: Int = Self.defaultCotypingDebounceMs
     var cotypingAcceptGranularity: CotypingAcceptGranularity = .word
     var cotypingAcceptKey: CotypingAcceptKey = .tab
-    var cotypingFullAcceptKey: CotypingFullAcceptKey = .backtick
+    var cotypingFullAcceptKey: CotypingFullAcceptKey = .doubleTap
     var cotypingTabMovesToNextField: Bool = false
     var cotypingAutoAcceptTrailingPunctuation: Bool = false
     var cotypingEscapeBehavior: CotypingEscapeBehavior = .pause
     var cotypingAddSpaceAfterAccept: Bool = false
     var cotypingPauseInLowPowerMode: Bool = true
-    var cotypingExcludedApps: String = "1Password, Keychain Access, Bitwarden, KeePassXC, Terminal, iTerm"
+    var cotypingExcludedApps: String = "1Password, Passwords, Keychain Access, Bitwarden, KeePassXC, Proton Pass, Dashlane, Terminal, iTerm, Ghostty, Warp, WezTerm, Alacritty, Kitty"
     var cotypingExcludedDomains: String = ""
     var cotypingSuggestInIntegratedTerminals: Bool = false
     var cotypingUseAppContext: Bool = true
-    var cotypingUseClipboard: Bool = true
+    var cotypingUseClipboard: Bool = false
     var cotypingUseVisibleContext: Bool = true
     var cotypingUseWindowText: Bool = true
     var cotypingUseMeetingMemory: Bool = false
     var cotypingUseScreenMemory: Bool = false
     var cotypingMatchHostStyle: Bool = true
-    var cotypingChromiumEnhancedAccessibility: Bool = true
+    var cotypingChromiumEnhancedAccessibility: Bool = false
     var cotypingMirrorPreference: CotypingMirrorPreference = .auto
     var cotypingAutocorrect: Bool = true
     var cotypingEmoji: Bool = true
@@ -617,6 +626,20 @@ struct AppSettings: Codable, Equatable {
         return clamped
     }
 
+    static let minimumRetentionDays: Int = 1
+    static let maximumRetentionDays: Int = 3_650
+    static let minimumScreenshotIntervalMinutes: Double = 0.5
+    static let maximumScreenshotIntervalMinutes: Double = 60
+
+    static func clampedRetentionDays(_ days: Int) -> Int {
+        min(maximumRetentionDays, max(minimumRetentionDays, days))
+    }
+
+    static func clampedScreenshotIntervalMinutes(_ minutes: Double) -> Double {
+        guard minutes.isFinite else { return AppSettings().screenshotIntervalMinutes }
+        return min(maximumScreenshotIntervalMinutes, max(minimumScreenshotIntervalMinutes, minutes))
+    }
+
     static func clampedSpeechSpeed(_ speed: Double) -> Double {
         guard speed.isFinite else { return AppSettings().speechSpeed }
         return min(maximumSpeechSpeed, max(minimumSpeechSpeed, speed))
@@ -698,6 +721,7 @@ struct AppSettings: Codable, Equatable {
         case useCalendarTitles
         case requireCalendarForBrowser
         case menuBarOnly
+        case unifiedInferenceEnabled
         case appTheme
         case appLanguage
         case textSize
@@ -740,6 +764,7 @@ struct AppSettings: Codable, Equatable {
         case dictationMicrophoneID
         case dictationLivePreview
         case dictationRetainAudio
+        case dictationPauseMedia
         case dictationCompositionBuiltInModelID
         case trackingEnabled
         case semanticSearchEnabled
@@ -756,6 +781,11 @@ struct AppSettings: Codable, Equatable {
         case selectionActionsShortcut
         case windowHandoffEnabled
         case windowHandoffShortcut
+        case shadowEnabled
+        case shadowShortcut
+        case shadowTriggerMode
+        case shadowSpeakReplies
+        case shadowAllowMemoryTools
         case dayDigestAutoEnabled
         case dayDigestHour
         case dayDigestCustomPrompt
@@ -774,6 +804,7 @@ struct AppSettings: Codable, Equatable {
         case meetingNoteExportFolder
         case meetingNoteExportFormat
         case meetingNoteExportIncludesTranscript
+        case includeRecapAttribution
         case dreamingEnabled
         case dreamingHour
         case dreamingFirstEligibleDayKey
@@ -825,6 +856,7 @@ struct AppSettings: Codable, Equatable {
         case noteTemplate
         case summaryLanguage
         case microphoneIsUser
+        case rememberSpeakerVoices
         case multiSpeakerDiarization
         case diarizationModel
         case cotypingEnabled
@@ -875,18 +907,27 @@ struct AppSettings: Codable, Equatable {
 
     static let wholeStoreCorruptionMarker = "all settings"
 
-    static func load(from defaults: UserDefaults = Self.defaults) -> AppSettings {
+    static func freshInstall(
+        capability: HardwareCapability = HardwareCapabilityProbe.current()
+    ) -> AppSettings {
+        ModelStackPreset.defaultPreset(for: capability).patch.applying(to: AppSettings())
+    }
+
+    static func load(
+        from defaults: UserDefaults = Self.defaults,
+        capability: HardwareCapability = HardwareCapabilityProbe.current()
+    ) -> AppSettings {
         let loaded: AppSettings
         if let data = defaults.data(forKey: key) {
             do {
                 loaded = try JSONDecoder().decode(AppSettings.self, from: data)
             } catch {
-                var reset = AppSettings()
+                var reset = AppSettings.freshInstall(capability: capability)
                 reset.corruptedSettingsKeys = [wholeStoreCorruptionMarker]
                 loaded = reset
             }
         } else {
-            loaded = AppSettings()
+            loaded = AppSettings.freshInstall(capability: capability)
         }
 #if LOKALBOT_UI_TEST_HOST
         var staged = loaded
@@ -923,6 +964,7 @@ struct AppSettings: Codable, Equatable {
         try c.encode(useCalendarTitles, forKey: .useCalendarTitles)
         try c.encode(requireCalendarForBrowser, forKey: .requireCalendarForBrowser)
         try c.encode(menuBarOnly, forKey: .menuBarOnly)
+        try c.encode(unifiedInferenceEnabled, forKey: .unifiedInferenceEnabled)
         try c.encode(appTheme, forKey: .appTheme)
         try c.encode(appLanguage, forKey: .appLanguage)
         try c.encode(textSize, forKey: .textSize)
@@ -967,6 +1009,7 @@ struct AppSettings: Codable, Equatable {
         try c.encode(dictationMicrophoneID, forKey: .dictationMicrophoneID)
         try c.encode(dictationLivePreview, forKey: .dictationLivePreview)
         try c.encode(dictationRetainAudio, forKey: .dictationRetainAudio)
+        try c.encode(dictationPauseMedia, forKey: .dictationPauseMedia)
         try c.encode(
             dictationCompositionBuiltInModelID,
             forKey: .dictationCompositionBuiltInModelID)
@@ -974,10 +1017,10 @@ struct AppSettings: Codable, Equatable {
         try c.encode(semanticSearchEnabled, forKey: .semanticSearchEnabled)
         try c.encode(effectiveScreenContextCaptureMode, forKey: .screenContextCaptureMode)
         try c.encode(effectiveScreenContextCaptureMode.capturesPixels, forKey: .screenshotsEnabled)
-        try c.encode(screenshotIntervalMinutes, forKey: .screenshotIntervalMinutes)
+        try c.encode(Self.clampedScreenshotIntervalMinutes(screenshotIntervalMinutes), forKey: .screenshotIntervalMinutes)
         try c.encode(meetingVisualContextEnabled, forKey: .meetingVisualContextEnabled)
         try c.encode(excludedScreenDomains, forKey: .excludedScreenDomains)
-        try c.encode(retentionDays, forKey: .retentionDays)
+        try c.encode(Self.clampedRetentionDays(retentionDays), forKey: .retentionDays)
         try c.encode(keepOCRTextForever, forKey: .keepOCRTextForever)
         try c.encode(quickRecallEnabled, forKey: .quickRecallEnabled)
         try c.encode(quickRecallShortcut, forKey: .quickRecallShortcut)
@@ -985,6 +1028,11 @@ struct AppSettings: Codable, Equatable {
         try c.encode(selectionActionsShortcut, forKey: .selectionActionsShortcut)
         try c.encode(windowHandoffEnabled, forKey: .windowHandoffEnabled)
         try c.encode(windowHandoffShortcut, forKey: .windowHandoffShortcut)
+        try c.encode(shadowEnabled, forKey: .shadowEnabled)
+        try c.encode(shadowShortcut, forKey: .shadowShortcut)
+        try c.encode(shadowTriggerMode, forKey: .shadowTriggerMode)
+        try c.encode(shadowSpeakReplies, forKey: .shadowSpeakReplies)
+        try c.encode(shadowAllowMemoryTools, forKey: .shadowAllowMemoryTools)
         try c.encode(dayDigestAutoEnabled, forKey: .dayDigestAutoEnabled)
         try c.encode(min(23, max(0, dayDigestHour)), forKey: .dayDigestHour)
         try c.encode(dayDigestCustomPrompt, forKey: .dayDigestCustomPrompt)
@@ -1003,6 +1051,7 @@ struct AppSettings: Codable, Equatable {
         try c.encode(meetingNoteExportFolder, forKey: .meetingNoteExportFolder)
         try c.encode(meetingNoteExportFormat, forKey: .meetingNoteExportFormat)
         try c.encode(meetingNoteExportIncludesTranscript, forKey: .meetingNoteExportIncludesTranscript)
+        try c.encode(includeRecapAttribution, forKey: .includeRecapAttribution)
         try c.encode(dreamingEnabled, forKey: .dreamingEnabled)
         try c.encode(min(23, max(0, dreamingHour)), forKey: .dreamingHour)
         try c.encodeIfPresent(
@@ -1058,6 +1107,7 @@ struct AppSettings: Codable, Equatable {
         try c.encode(multiSpeakerDiarization, forKey: .multiSpeakerDiarization)
         try c.encode(diarizationModel, forKey: .diarizationModel)
         try c.encode(microphoneIsUser, forKey: .microphoneIsUser)
+        try c.encode(rememberSpeakerVoices, forKey: .rememberSpeakerVoices)
         try c.encode(cotypingEnabled, forKey: .cotypingEnabled)
         try c.encode(cotypingUserName, forKey: .cotypingUserName)
         try c.encode(cotypingStyleNote, forKey: .cotypingStyleNote)
@@ -1121,7 +1171,7 @@ struct AppSettings: Codable, Equatable {
         }
         let meetingSettingsVersion = decode(.meetingSettingsVersion, 0)
         echoCancellation = decode(.echoCancellation, defaults.echoCancellation)
-        autoRecordMode = decode(.autoRecordMode, c.contains(.autoRecordMode) ? defaults.autoRecordMode : .automatic)
+        autoRecordMode = decode(.autoRecordMode, defaults.autoRecordMode)
         detectOtherBrowserCalls = decode(.detectOtherBrowserCalls, defaults.detectOtherBrowserCalls)
         if let apps = try? c.decode([AdditionalCallApp].self, forKey: .additionalCallApps) {
             additionalCallApps = AdditionalCallApp.unique(apps)
@@ -1135,6 +1185,7 @@ struct AppSettings: Codable, Equatable {
         useCalendarTitles = decode(.useCalendarTitles, defaults.useCalendarTitles)
         requireCalendarForBrowser = decode(.requireCalendarForBrowser, defaults.requireCalendarForBrowser)
         menuBarOnly = decode(.menuBarOnly, defaults.menuBarOnly)
+        unifiedInferenceEnabled = decode(.unifiedInferenceEnabled, defaults.unifiedInferenceEnabled)
         appTheme = decode(.appTheme, defaults.appTheme)
         appLanguage = decode(.appLanguage, defaults.appLanguage)
         textSize = decode(.textSize, defaults.textSize)
@@ -1172,8 +1223,8 @@ struct AppSettings: Codable, Equatable {
         speechVoice = decode(.speechVoice, defaults.speechVoice)
         speechSpeed = Self.clampedSpeechSpeed(decode(.speechSpeed, defaults.speechSpeed))
         dictationEnabled = decode(.dictationEnabled, defaults.dictationEnabled)
-        dictationIntent = decode(.dictationIntent, .compose)
-        dictationUseScreenContext = decode(.dictationUseScreenContext, true)
+        dictationIntent = decode(.dictationIntent, defaults.dictationIntent)
+        dictationUseScreenContext = decode(.dictationUseScreenContext, defaults.dictationUseScreenContext)
         dictationUseVisibleContext = decode(.dictationUseVisibleContext, false)
         dictationUseMeetingMemory = decode(.dictationUseMeetingMemory, false)
         dictationUseScreenMemory = decode(.dictationUseScreenMemory, false)
@@ -1186,20 +1237,22 @@ struct AppSettings: Codable, Equatable {
         dictationMicrophoneID = decode(.dictationMicrophoneID, defaults.dictationMicrophoneID)
         dictationLivePreview = decode(.dictationLivePreview, defaults.dictationLivePreview)
         dictationRetainAudio = decode(.dictationRetainAudio, defaults.dictationRetainAudio)
+        dictationPauseMedia = decode(.dictationPauseMedia, defaults.dictationPauseMedia)
         dictationCompositionBuiltInModelID = decode(
             .dictationCompositionBuiltInModelID, defaults.dictationCompositionBuiltInModelID)
         trackingEnabled = decode(.trackingEnabled, defaults.trackingEnabled)
         semanticSearchEnabled = decode(.semanticSearchEnabled, defaults.semanticSearchEnabled)
-        let legacyScreenshotsEnabled = decode(.screenshotsEnabled, true)
+        let legacyScreenshotsEnabled = decode(.screenshotsEnabled, false)
         screenContextCaptureMode = decode(
             .screenContextCaptureMode,
             c.contains(.screenContextCaptureMode) ? defaults.screenContextCaptureMode : (legacyScreenshotsEnabled ? .visualContext : .activityOnly))
         screenshotsEnabled = screenContextCaptureMode.capturesPixels
-        screenshotIntervalMinutes = decode(.screenshotIntervalMinutes, defaults.screenshotIntervalMinutes)
+        screenshotIntervalMinutes = Self.clampedScreenshotIntervalMinutes(
+            decode(.screenshotIntervalMinutes, defaults.screenshotIntervalMinutes))
         meetingVisualContextEnabled = decode(
             .meetingVisualContextEnabled, defaults.meetingVisualContextEnabled)
         excludedScreenDomains = decode(.excludedScreenDomains, defaults.excludedScreenDomains)
-        retentionDays = decode(.retentionDays, defaults.retentionDays)
+        retentionDays = Self.clampedRetentionDays(decode(.retentionDays, defaults.retentionDays))
         keepOCRTextForever = decode(.keepOCRTextForever, defaults.keepOCRTextForever)
         quickRecallEnabled = decode(.quickRecallEnabled, defaults.quickRecallEnabled)
         let storedQuickRecallShortcut = decode(.quickRecallShortcut, defaults.quickRecallShortcut)
@@ -1213,6 +1266,13 @@ struct AppSettings: Codable, Equatable {
         let storedWindowHandoffShortcut = decode(.windowHandoffShortcut, defaults.windowHandoffShortcut)
         windowHandoffShortcut = storedWindowHandoffShortcut.quickRecallProblem == nil
             ? storedWindowHandoffShortcut : defaults.windowHandoffShortcut
+        shadowEnabled = decode(.shadowEnabled, defaults.shadowEnabled)
+        let storedShadowShortcut = decode(.shadowShortcut, defaults.shadowShortcut)
+        shadowShortcut = storedShadowShortcut.problem == nil
+            ? storedShadowShortcut : defaults.shadowShortcut
+        shadowTriggerMode = decode(.shadowTriggerMode, defaults.shadowTriggerMode)
+        shadowSpeakReplies = decode(.shadowSpeakReplies, defaults.shadowSpeakReplies)
+        shadowAllowMemoryTools = decode(.shadowAllowMemoryTools, defaults.shadowAllowMemoryTools)
         dayDigestAutoEnabled = decode(.dayDigestAutoEnabled, defaults.dayDigestAutoEnabled)
         dayDigestHour = min(23, max(0, decode(.dayDigestHour, defaults.dayDigestHour)))
         dayDigestCustomPrompt = decode(.dayDigestCustomPrompt, defaults.dayDigestCustomPrompt)
@@ -1243,6 +1303,8 @@ struct AppSettings: Codable, Equatable {
             .meetingNoteExportFormat, defaults.meetingNoteExportFormat)
         meetingNoteExportIncludesTranscript = decode(
             .meetingNoteExportIncludesTranscript, defaults.meetingNoteExportIncludesTranscript)
+        includeRecapAttribution = decode(
+            .includeRecapAttribution, defaults.includeRecapAttribution)
         dreamingEnabled = decode(.dreamingEnabled, defaults.dreamingEnabled)
         dreamingHour = min(23, max(0, decode(.dreamingHour, defaults.dreamingHour)))
         dreamingFirstEligibleDayKey = decode(.dreamingFirstEligibleDayKey, String?.none)
@@ -1307,6 +1369,7 @@ struct AppSettings: Codable, Equatable {
         multiSpeakerDiarization = decode(.multiSpeakerDiarization, defaults.multiSpeakerDiarization)
         diarizationModel = decode(.diarizationModel, .community1)
         microphoneIsUser = decode(.microphoneIsUser, defaults.microphoneIsUser)
+        rememberSpeakerVoices = decode(.rememberSpeakerVoices, defaults.rememberSpeakerVoices)
         cotypingEnabled = decode(.cotypingEnabled, defaults.cotypingEnabled)
         cotypingUserName = decode(.cotypingUserName, defaults.cotypingUserName)
         cotypingStyleNote = decode(.cotypingStyleNote, defaults.cotypingStyleNote)
@@ -1340,7 +1403,7 @@ struct AppSettings: Codable, Equatable {
         cotypingUseAppContext = decode(.cotypingUseAppContext, defaults.cotypingUseAppContext)
         cotypingUseClipboard = decode(.cotypingUseClipboard, defaults.cotypingUseClipboard)
         cotypingUseVisibleContext = decode(.cotypingUseVisibleContext, false)
-        cotypingUseWindowText = decode(.cotypingUseWindowText, true)
+        cotypingUseWindowText = decode(.cotypingUseWindowText, false)
         cotypingUseMeetingMemory = decode(.cotypingUseMeetingMemory, defaults.cotypingUseMeetingMemory)
         cotypingUseScreenMemory = decode(.cotypingUseScreenMemory, defaults.cotypingUseScreenMemory)
         cotypingMatchHostStyle = decode(.cotypingMatchHostStyle, defaults.cotypingMatchHostStyle)

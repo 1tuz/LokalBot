@@ -12,6 +12,7 @@ pub enum Command {
         app_name: Option<String>,
     },
     StopRecording,
+    StopRecordingForInactivity(Uuid),
     PrepareForQuit(crossbeam_channel::Sender<bool>),
     ProcessMeeting {
         meeting_id: Uuid,
@@ -55,13 +56,27 @@ pub enum Command {
         event: Box<lokalbot_core::calendar::CalendarEvent>,
         generate: bool,
     },
+    PrepareMeetings {
+        events: Vec<lokalbot_core::calendar::CalendarEvent>,
+        primary_id: Option<String>,
+    },
     StartDetectedRecording {
+        call_id: Uuid,
         title: String,
         app_name: String,
         calendar: Option<Box<lokalbot_core::calendar::CalendarEvent>>,
     },
-    CallEnded,
+    OfferDetectedRecording {
+        call_id: Uuid,
+        title: String,
+    },
+    AcceptDetectedRecording {
+        call_id: Uuid,
+        title: String,
+    },
+    CallEnded(Uuid),
     SplitForCalendarHandoff {
+        call_id: Uuid,
         title: String,
         app_name: String,
         calendar: Box<lokalbot_core::calendar::CalendarEvent>,
@@ -162,7 +177,7 @@ pub enum EngineEvent {
         is_error: bool,
     },
     MeetingDetected {
-        app_name: String,
+        call_id: Uuid,
         title: String,
     },
     Dictation(DictationUpdate),

@@ -29,6 +29,11 @@ enum TodayAgenda {
             if case .recording(let meeting) = source { return meeting }
             return nil
         }
+
+        var event: CalendarMeetingCandidate? {
+            if case .event(let event) = source { return event }
+            return nil
+        }
     }
 
     enum Row: Identifiable, Equatable {
@@ -107,13 +112,26 @@ enum TodayAgenda {
         in schedule: [CalendarMeetingCandidate],
         now: Date,
         recordedEventIDs: Set<String> = [],
-        window: TimeInterval = nextMeetingWindow
+        window: TimeInterval? = nil
     ) -> CalendarMeetingCandidate? {
         guard let next = UpcomingMeetingSelector.primary(
             from: schedule.filter { !recordedEventIDs.contains($0.externalID) }, now: now),
-            next.endDate > now,
-            next.startDate.timeIntervalSince(now) <= window else { return nil }
+            next.endDate > now else { return nil }
+        if let window, next.startDate.timeIntervalSince(now) > window { return nil }
         return next
+    }
+
+    static func preparableEvents(
+        in schedule: [CalendarMeetingCandidate],
+        recordedEventIDs: Set<String> = [],
+        now: Date
+    ) -> [CalendarMeetingCandidate] {
+        var seen: Set<String> = []
+        return schedule.filter { candidate in
+            !recordedEventIDs.contains(candidate.externalID)
+                && candidate.endDate >= now
+                && seen.insert(candidate.externalID).inserted
+        }
     }
 }
 
@@ -227,6 +245,7 @@ enum TodayPreparation {
         let text: String
         let source: String
         let date: Date?
+        var due: String?
         var awaitingReply = false
         var target: Target?
     }
@@ -239,8 +258,10 @@ enum TodayPreparation {
         if let thread = evidence.emailThreads.first { rows.append(row(thread)) }
         if evidence.decisions.isEmpty, evidence.commitments.isEmpty, evidence.projects.isEmpty,
            let related = evidence.relatedMeetings.first {
+            let recap = TodayMeetingRecap.line(fromSummary: related.summary)
             rows.append(Row(id: "related-\(related.meeting.id.uuidString)", kind: .recentMeeting,
-                            text: related.meeting.displayTitle, source: "",
+                            text: recap ?? related.meeting.displayTitle,
+                            source: recap == nil ? "" : related.meeting.displayTitle,
                             date: related.meeting.startedAt, target: .meeting(related.meeting.id)))
         }
         return rows
@@ -264,13 +285,21 @@ enum TodayPreparation {
     private static func row(_ reference: UpcomingMeetingReference) -> Row {
         let owner = reference.owner?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let isCommitment = reference.kind == .commitment
-        let source = isCommitment && !owner.isEmpty
-            ? SpeakerDisplayName.label(owner, identity: reference.isForUser ? .user : .unresolved)
-            : reference.meetingTitle
+        let source: String
+        if isCommitment && reference.isForUser {
+            source = "You"
+        } else if isCommitment, !owner.isEmpty {
+            let label = SpeakerDisplayName.label(owner, identity: .unresolved)
+            source = PeopleDirectory.isPlaceholder(label) ? reference.meetingTitle : label
+        } else {
+            source = reference.meetingTitle
+        }
+        let trimmedDue = reference.due?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let due = isCommitment && trimmedDue?.isEmpty == false ? trimmedDue : nil
         return Row(id: "\(reference.kind.rawValue)-\(reference.id)",
                    kind: isCommitment ? .commitment : .decision,
                    text: reference.text, source: source, date: reference.meetingDate,
-                   target: .meeting(reference.meetingID))
+                   due: due, target: .meeting(reference.meetingID))
     }
 
     private static func row(_ project: UpcomingMeetingProjectContext) -> Row {

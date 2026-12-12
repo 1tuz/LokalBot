@@ -80,7 +80,9 @@ final class ModelDownloadManagerCancellationTests: XCTestCase {
                        ModelDownloadManager.unpinnedHuggingFaceMessage)
         XCTAssertNil(ModelDownloadManager.sourceRefusal(for: entry(pinned, sha256: digest)))
         XCTAssertNil(ModelDownloadManager.sourceRefusal(for: entry(pinned + "#sha256=\(digest)")))
-        XCTAssertNil(ModelDownloadManager.sourceRefusal(for: entry("https://mirror.example.com/model.gguf")))
+        XCTAssertEqual(ModelDownloadManager.sourceRefusal(for: entry("https://mirror.example.com/model.gguf")),
+                       "Model downloads must include a pinned SHA-256 hash.")
+        XCTAssertNil(ModelDownloadManager.sourceRefusal(for: entry("https://mirror.example.com/model.gguf", sha256: digest)))
         XCTAssertEqual(ModelDownloadManager.sourceRefusal(for: entry("http://mirror.example.com/model.gguf")),
                        "Model downloads must use an https:// URL.")
         for catalogEntry in ModelCatalog.entries {
@@ -218,6 +220,90 @@ final class ModelDownloadManagerCancellationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: resumeManifest.path))
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: root.appendingPathComponent("models/model.gguf").path))
+    }
+
+    func testMultiShardDownloadVerifiesResumesAndDeletesAllShards() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("multi-shard-\(UUID().uuidString)", isDirectory: true)
+        let storage = StorageManager(rootURL: root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let shard1Data = Data("GGUF-shard-one".utf8)
+        let shard2Data = Data("GGUF-shard-two-longer".utf8)
+        let src1 = root.appendingPathComponent("src1.gguf")
+        let src2 = root.appendingPathComponent("src2.gguf")
+        try shard1Data.write(to: src1)
+        try shard2Data.write(to: src2)
+        let digest1 = try SHA256Verifier.hexDigest(of: src1)
+        let digest2 = try SHA256Verifier.hexDigest(of: src2)
+
+        let rev = String(repeating: "c", count: 40)
+        let entry = ModelCatalog.Entry(
+            id: "multi-shard-test",
+            displayName: "Multi Shard",
+            fileName: "Multi-00001-of-00002.gguf",
+            url: "https://huggingface.co/org/repo/resolve/\(rev)/Multi-00001-of-00002.gguf",
+            sha256: digest1,
+            sizeBytes: Int64(shard1Data.count + shard2Data.count),
+            sizeGB: 0.000_000_035,
+            blurb: "",
+            disablesThinking: false,
+            additionalFiles: [
+                ModelCatalog.FileShard(
+                    fileName: "Multi-00002-of-00002.gguf",
+                    url: "https://huggingface.co/org/repo/resolve/\(rev)/Multi-00002-of-00002.gguf",
+                    sha256: digest2,
+                    sizeBytes: Int64(shard2Data.count))
+            ])
+
+        final class DownloadLog: @unchecked Sendable {
+            let lock = NSLock()
+            var urls: [String] = []
+            func record(_ url: String) {
+                lock.lock()
+                urls.append(url)
+                lock.unlock()
+            }
+        }
+        let log = DownloadLog()
+        let manager = ModelDownloadManager(
+            stagedDownloader: { url, _, _, _, _ in
+                log.record(url.lastPathComponent)
+                let staged = root.appendingPathComponent("staged-\(UUID().uuidString).gguf")
+                let payload = url.lastPathComponent.contains("00001") ? shard1Data : shard2Data
+                try payload.write(to: staged)
+                return staged
+            })
+
+        let url = try await manager.ensureAvailable(entry, storage: storage)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let dest1 = models.appendingPathComponent("Multi-00001-of-00002.gguf")
+        let dest2 = models.appendingPathComponent("Multi-00002-of-00002.gguf")
+        XCTAssertEqual(url, dest1)
+        XCTAssertEqual(log.urls, ["Multi-00001-of-00002.gguf", "Multi-00002-of-00002.gguf"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dest1.appendingPathExtension("sha256").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dest2.appendingPathExtension("sha256").path))
+
+        try Data("GGUF-short".utf8).write(to: dest2)
+        let corruptCheck = await manager.verifiedExistingURL(entry, storage: storage)
+        XCTAssertNil(corruptCheck)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest2.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dest1.path))
+
+        let resumed = try await manager.ensureAvailable(entry, storage: storage)
+        XCTAssertEqual(resumed, dest1)
+        XCTAssertEqual(log.urls, [
+            "Multi-00001-of-00002.gguf",
+            "Multi-00002-of-00002.gguf",
+            "Multi-00002-of-00002.gguf",
+        ])
+
+        manager.delete(entry, storage: storage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest2.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest1.appendingPathExtension("sha256").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest2.appendingPathExtension("sha256").path))
     }
 }
 

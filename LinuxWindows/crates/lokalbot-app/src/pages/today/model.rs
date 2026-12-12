@@ -142,6 +142,7 @@ pub(crate) enum EntryStatus {
 pub(super) struct Entry {
     pub id: String,
     pub meeting: Option<Meeting>,
+    pub event_id: Option<String>,
     pub title: String,
     pub start: DateTime<Utc>,
     pub status: EntryStatus,
@@ -198,6 +199,7 @@ pub(super) fn agenda_entries(
         .map(|m| Entry {
             id: format!("recording-{}", m.id),
             meeting: Some((*m).clone()),
+            event_id: None,
             title: m.display_title(),
             start: m.started_at,
             status: if Some(m.id) == live_meeting {
@@ -220,6 +222,7 @@ pub(super) fn agenda_entries(
                 Entry {
                     id: format!("event-{}", e.external_id),
                     meeting: None,
+                    event_id: Some(e.external_id.clone()),
                     title: e.title.clone(),
                     start: e.start,
                     status: event_status(e, now),
@@ -263,10 +266,25 @@ pub(super) fn next_meeting<'a>(
         .cloned()
         .collect();
     let next = selector::primary(&candidates, now, None)?;
-    if next.end <= now || (next.start - now).num_seconds() > NEXT_MEETING_WINDOW_SECONDS {
+    if next.end <= now {
         return None;
     }
     schedule.iter().find(|e| e.external_id == next.external_id)
+}
+
+pub(super) fn preparable_events(
+    schedule: &[CalendarEvent],
+    recorded: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Vec<CalendarEvent> {
+    let mut seen = HashSet::new();
+    schedule
+        .iter()
+        .filter(|e| {
+            !recorded.contains(&e.external_id) && e.end >= now && seen.insert(e.external_id.clone())
+        })
+        .cloned()
+        .collect()
 }
 
 pub(super) const RECAP_MAXIMUM_CHARACTERS: usize = 220;
@@ -533,6 +551,7 @@ pub(super) struct PreparationRow {
     pub text: String,
     pub source: Option<String>,
     pub source_is_user: bool,
+    pub due: Option<String>,
     pub date: Option<NaiveDate>,
     pub target: Option<Uuid>,
 }
@@ -541,7 +560,19 @@ fn reference_row(reference: &lokalbot_ai::upcoming::UpcomingReference) -> Prepar
     use lokalbot_ai::upcoming::ReferenceKind;
     let owner = reference.owner.as_deref().map(str::trim).unwrap_or("");
     let commitment = reference.kind == ReferenceKind::Commitment;
-    let by_owner = commitment && !owner.is_empty();
+    let usable_owner =
+        commitment && !owner.is_empty() && !lokalbot_core::people::is_placeholder(owner);
+    let source_is_user = commitment && reference.is_for_user;
+    let due = commitment
+        .then(|| {
+            reference
+                .due
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+        })
+        .flatten()
+        .map(str::to_string);
     PreparationRow {
         id: format!("{:?}-{}", reference.kind, reference.id),
         kind: if commitment {
@@ -550,14 +581,15 @@ fn reference_row(reference: &lokalbot_ai::upcoming::UpcomingReference) -> Prepar
             PreparationKind::Decision
         },
         text: reference.text.clone(),
-        source: if by_owner && reference.is_for_user {
+        source: if source_is_user {
             None
-        } else if by_owner {
+        } else if usable_owner {
             Some(owner.to_string())
         } else {
             Some(reference.meeting_title.clone())
         },
-        source_is_user: by_owner && reference.is_for_user,
+        source_is_user,
+        due,
         date: Some(lokalbot_core::time::local_day(reference.meeting_date)),
         target: Some(reference.meeting_id),
     }
@@ -570,6 +602,7 @@ fn project_row(project: &lokalbot_ai::upcoming::UpcomingProject) -> PreparationR
         text: format!("{} — {}", project.name, project.status),
         source: None,
         source_is_user: false,
+        due: None,
         date: lokalbot_core::dream::day_from_key(&project.last_active_day),
         target: None,
     }
@@ -585,12 +618,14 @@ pub(super) fn preparation_rows(evidence: &UpcomingEvidence) -> Vec<PreparationRo
         && evidence.projects.is_empty()
         && let Some(related) = evidence.related_meetings.first()
     {
+        let recap = recap_line(&related.summary);
         rows.push(PreparationRow {
             id: format!("related-{}", related.meeting_id),
             kind: PreparationKind::RecentMeeting,
-            text: related.title.clone(),
-            source: None,
+            text: recap.clone().unwrap_or_else(|| related.title.clone()),
+            source: recap.map(|_| related.title.clone()),
             source_is_user: false,
+            due: None,
             date: Some(lokalbot_core::time::local_day(related.started_at)),
             target: Some(related.meeting_id),
         });
@@ -923,15 +958,17 @@ mod tests {
     }
 
     #[test]
-    fn the_next_meeting_appears_within_the_hour_only() {
-        let schedule = vec![event("review", at(11, 0))];
+    fn the_next_meeting_appears_however_far_ahead_it_is() {
+        let schedule = vec![event("review", at(16, 30)), event("later", at(18, 0))];
         let none = HashSet::new();
-        assert!(next_meeting(&schedule, at(9, 59), &none).is_none());
         assert_eq!(
-            next_meeting(&schedule, at(10, 0), &none).map(|e| e.external_id.as_str()),
+            next_meeting(&schedule, at(8, 0), &none).map(|e| e.external_id.as_str()),
             Some("review")
         );
-        assert!(next_meeting(&schedule, at(10, 48), &none).is_some());
+        assert_eq!(
+            next_meeting(&schedule, at(16, 0), &none).map(|e| e.external_id.as_str()),
+            Some("review")
+        );
     }
 
     #[test]
@@ -1182,6 +1219,34 @@ mod tests {
     }
 
     #[test]
+    fn preparation_hides_placeholder_owners_surfaces_due_and_uses_summary_recap() {
+        let mut with_placeholder = evidence();
+        let mut commitment = reference_of(
+            ReferenceKind::Commitment,
+            "Share the two-page brief",
+            Some("Them 1"),
+            false,
+        );
+        commitment.due = Some("Tuesday".into());
+        with_placeholder.commitments = vec![commitment];
+
+        let rows = preparation_rows(&with_placeholder);
+        assert_eq!(rows[0].source.as_deref(), Some("Design review"));
+        assert_eq!(rows[0].due.as_deref(), Some("Tuesday"));
+
+        let mut recap_only = evidence();
+        recap_only.related_meetings[0].summary =
+            "## TL;DR\n- Agreed to keep the staged launch for Tuesday [03:12].".into();
+        let recap_rows = preparation_rows(&recap_only);
+        assert_eq!(recap_rows[0].kind, PreparationKind::RecentMeeting);
+        assert_eq!(
+            recap_rows[0].text,
+            "Agreed to keep the staged launch for Tuesday."
+        );
+        assert_eq!(recap_rows[0].source.as_deref(), Some("Atlas review"));
+    }
+
+    #[test]
     fn priorities_are_today_s_for_yesterday_s_brief_and_named_for_older_ones() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
         assert!(brief_is_current("2026-11-15", today));
@@ -1208,5 +1273,37 @@ mod tests {
             priorities_source("someday", today),
             PrioritiesSource::PreviousWorkday
         );
+    }
+
+    #[test]
+    fn preparable_events_keep_all_active_and_upcoming_unrecorded_meetings() {
+        let now = at(10, 48);
+        let ended = event("ended", at(8, 0));
+        let recorded = event("recorded", at(10, 30));
+        let active = event("active", at(10, 30));
+        let next = event("next", at(11, 30));
+        let duplicate_next = event("next", at(11, 30));
+        let evening = event("evening", at(16, 0));
+        let recorded_ids: HashSet<String> = ["recorded".to_string()].into_iter().collect();
+
+        let preparable = preparable_events(
+            &[
+                ended,
+                recorded,
+                active,
+                next.clone(),
+                duplicate_next,
+                evening,
+            ],
+            &recorded_ids,
+            now,
+        );
+        let ids: Vec<&str> = preparable.iter().map(|e| e.external_id.as_str()).collect();
+        assert_eq!(ids, ["active", "next", "evening"]);
+
+        let standup = recording(1, "Standup", at(9, 0));
+        let entries = agenda_entries(&[&standup], &[next], None, now);
+        assert_eq!(entries[0].event_id, None);
+        assert_eq!(entries[1].event_id.as_deref(), Some("next"));
     }
 }

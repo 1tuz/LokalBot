@@ -17,8 +17,75 @@ use crate::error::{AiError, check_cancelled};
 use crate::process;
 
 mod cuda;
+pub mod inferd;
 
-pub const LLAMA_BUILD: &str = "b12613";
+pub const LLAMA_BUILD: &str = "b12977";
+pub const MAIN_MAX_CONCURRENT_REQUESTS: usize = 2;
+const KV_CACHE_TYPE: &str = "q8_0";
+const GPU_VRAM_HEADROOM_MIB: u64 = 1_280;
+const MIN_MOE_CACHE_MIB: u64 = 1_024;
+const MOE_CACHE_GRANULARITY_MIB: u64 = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LargeMoeProfile {
+    full_offload_mib: u64,
+    base_resident_mib: u64,
+}
+
+fn large_moe_profile(model_id: &str) -> Option<LargeMoeProfile> {
+    match model_id {
+        "qwen4-35b-a3b" => Some(LargeMoeProfile {
+            full_offload_mib: 21_600,
+            base_resident_mib: 4_096,
+        }),
+        "qwen3.6-35b-a3b" | "inkling-2-mini" => Some(LargeMoeProfile {
+            full_offload_mib: 19_500,
+            base_resident_mib: 3_584,
+        }),
+        _ => None,
+    }
+}
+
+fn moe_cache_mib(model_id: &str, total_vram_mib: u64) -> Option<u64> {
+    let profile = large_moe_profile(model_id)?;
+    let usable = total_vram_mib.saturating_sub(GPU_VRAM_HEADROOM_MIB);
+    if usable >= profile.full_offload_mib {
+        return None;
+    }
+    let raw = usable
+        .saturating_sub(profile.base_resident_mib)
+        .max(MIN_MOE_CACHE_MIB);
+    let aligned = (raw / MOE_CACHE_GRANULARITY_MIB) * MOE_CACHE_GRANULARITY_MIB;
+    Some(aligned.max(MIN_MOE_CACHE_MIB))
+}
+
+fn parse_vram_mib(device_name: &str) -> Option<(u64, u64)> {
+    for group in device_name.rsplit('(') {
+        let Some(content) = group.split(')').next() else {
+            continue;
+        };
+        let Some((total_part, free_part)) = content.split_once(',') else {
+            continue;
+        };
+        let Some(total) = total_part
+            .trim()
+            .strip_suffix("MiB")
+            .and_then(|s| s.trim().parse().ok())
+        else {
+            continue;
+        };
+        let Some(free) = free_part
+            .trim()
+            .strip_suffix("free")
+            .and_then(|s| s.trim().strip_suffix("MiB"))
+            .and_then(|s| s.trim().parse().ok())
+        else {
+            continue;
+        };
+        return Some((total, free));
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,16 +155,16 @@ const ASSETS: &[RuntimeAsset] = &[
     RuntimeAsset {
         backend: LlamaBackend::Vulkan,
         tag: "win-vulkan-x64",
-        name: "llama-b12613-bin-win-vulkan-x64.zip",
-        size: 38_845_965,
-        sha256: "56f1fca056efc933a39226fa767328a0082ebd42ec3c4d2e0193a37ac44abdee",
+        name: "llama-b12977-bin-win-vulkan-x64.zip",
+        size: 38_599_391,
+        sha256: "7eb25d19b6279242eadcd6bca45a1ffb2660b7de7fe074014ae6e2dc739c511f",
     },
     RuntimeAsset {
         backend: LlamaBackend::Cpu,
         tag: "win-cpu-x64",
-        name: "llama-b12613-bin-win-cpu-x64.zip",
-        size: 25_009_376,
-        sha256: "4c4ca218083b090393f517b598e7c86fc61e62f4d15f8748d6fedf24f809f429",
+        name: "llama-b12977-bin-win-cpu-x64.zip",
+        size: 25_598_865,
+        sha256: "1c61e1b217253870cd32b1f8b066c8d9873776b30a3f26720f33468361dd78f8",
     },
 ];
 
@@ -108,16 +175,16 @@ const ASSETS: &[RuntimeAsset] = &[
     RuntimeAsset {
         backend: LlamaBackend::Vulkan,
         tag: "ubuntu-vulkan-x64",
-        name: "llama-b12613-bin-ubuntu-vulkan-x64.tar.gz",
-        size: 36_860_521,
-        sha256: "0f9e00b9d370ae23319ed1cede97b3edbee4ba826b593f2181a2972e99e44e4e",
+        name: "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz",
+        size: 36_505_403,
+        sha256: "0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a",
     },
     RuntimeAsset {
         backend: LlamaBackend::Cpu,
         tag: "ubuntu-x64",
-        name: "llama-b12613-bin-ubuntu-x64.tar.gz",
-        size: 23_184_889,
-        sha256: "1a1af0cb6dc2af9779e10085266de44084288d58a2917e14b64400c436fb124a",
+        name: "llama-b12977-bin-ubuntu-x64.tar.gz",
+        size: 23_770_604,
+        sha256: "59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b",
     },
 ];
 
@@ -165,14 +232,16 @@ pub enum Role {
     Embedder,
     Autocomplete,
     MediaEmbedder,
+    QwenAsr,
 }
 
 impl Role {
-    pub const ALL: [Role; 4] = [
+    pub const ALL: [Role; 5] = [
         Role::Main,
         Role::Embedder,
         Role::Autocomplete,
         Role::MediaEmbedder,
+        Role::QwenAsr,
     ];
 
     pub fn release_port(self) -> u16 {
@@ -181,6 +250,7 @@ impl Role {
             Role::Embedder => 17_873,
             Role::Autocomplete => 17_874,
             Role::MediaEmbedder => 17_875,
+            Role::QwenAsr => 17_877,
         }
     }
 
@@ -193,6 +263,15 @@ impl Role {
             Role::Main => 32_768,
             Role::Embedder | Role::MediaEmbedder => 2_048,
             Role::Autocomplete => 4_096,
+            Role::QwenAsr => crate::qwen_asr::GPU_CONTEXT_TOKENS,
+        }
+    }
+
+    pub fn context_tokens_for(self, backend: LlamaBackend) -> u32 {
+        if self == Role::QwenAsr && !backend.is_gpu() {
+            crate::qwen_asr::CPU_CONTEXT_TOKENS
+        } else {
+            self.context_tokens()
         }
     }
 
@@ -200,7 +279,7 @@ impl Role {
         match self {
             Role::Main | Role::Embedder => Duration::from_secs(600),
             Role::Autocomplete => Duration::from_secs(900),
-            Role::MediaEmbedder => Duration::from_secs(120),
+            Role::MediaEmbedder | Role::QwenAsr => Duration::from_secs(120),
         }
     }
 
@@ -210,6 +289,7 @@ impl Role {
             Role::Embedder => "embedder",
             Role::Autocomplete => "autocomplete",
             Role::MediaEmbedder => "media-embedder",
+            Role::QwenAsr => "qwen-asr",
         }
     }
 
@@ -218,26 +298,54 @@ impl Role {
     }
 
     fn projector_args(self, projector: &Path) -> Vec<String> {
-        if self != Role::MediaEmbedder {
-            return Vec::new();
+        match self {
+            Role::MediaEmbedder => vec![
+                "--mmproj".into(),
+                projector.to_string_lossy().into_owned(),
+                "--image-min-tokens".into(),
+                "1".into(),
+                "--image-max-tokens".into(),
+                "1120".into(),
+            ],
+            Role::QwenAsr => vec!["--mmproj".into(), projector.to_string_lossy().into_owned()],
+            _ => Vec::new(),
         }
-        vec![
-            "--mmproj".into(),
-            projector.to_string_lossy().into_owned(),
-            "--image-min-tokens".into(),
-            "1".into(),
-            "--image-max-tokens".into(),
-            "1120".into(),
-        ]
     }
 
-    fn extra_args(self, flags: &[String]) -> Vec<String> {
+    fn env_vars(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Role::QwenAsr => &[("LLAMA_MEDIA_MARKER", crate::qwen_asr::MEDIA_MARKER)],
+            _ => &[],
+        }
+    }
+
+    fn extra_args(self, flags: &[String], backend: LlamaBackend) -> Vec<String> {
         let has = |flag: &str| flags.iter().any(|f| f == flag);
         let mut args: Vec<String> = Vec::new();
         match self {
             Role::Main => {
+                if has("--kv-unified") {
+                    args.extend([
+                        "--parallel".into(),
+                        MAIN_MAX_CONCURRENT_REQUESTS.to_string(),
+                        "--kv-unified".into(),
+                    ]);
+                }
+                if has("--ubatch-size") {
+                    args.extend(["--ubatch-size".into(), "2048".into()]);
+                }
                 if has("--cache-ram") {
                     args.extend(["--cache-ram".into(), "2048".into()]);
+                }
+                if has("--cache-type-k") && has("--cache-type-v") && has("--flash-attn") {
+                    args.extend([
+                        "--cache-type-k".into(),
+                        KV_CACHE_TYPE.into(),
+                        "--cache-type-v".into(),
+                        KV_CACHE_TYPE.into(),
+                        "--flash-attn".into(),
+                        "on".into(),
+                    ]);
                 }
                 if has("--reasoning") {
                     args.extend(["--reasoning".into(), "auto".into()]);
@@ -265,9 +373,58 @@ impl Role {
                 if has("--swa-full") {
                     args.push("--swa-full".into());
                 }
+                if backend == LlamaBackend::Vulkan && has("--flash-attn") {
+                    args.extend(["--flash-attn".into(), "off".into()]);
+                }
+            }
+            Role::QwenAsr => {
+                args.extend([
+                    "--parallel".into(),
+                    crate::qwen_asr::max_concurrent(backend).to_string(),
+                ]);
+                if has("--ubatch-size") {
+                    args.extend(["--ubatch-size".into(), "2048".into()]);
+                }
+                if has("--cache-ram") {
+                    args.extend(["--cache-ram".into(), "0".into()]);
+                }
             }
         }
         args
+    }
+
+    fn model_spec_args(self, flags: &[String], model_id: &str) -> Vec<String> {
+        if self != Role::Main || large_moe_profile(model_id).is_none() {
+            return Vec::new();
+        }
+        if flags.iter().any(|f| f == "--spec-type") {
+            return vec!["--spec-type".into(), "ngram-mod".into()];
+        }
+        Vec::new()
+    }
+
+    fn moe_cache_args(
+        self,
+        flags: &[String],
+        backend: LlamaBackend,
+        model_id: &str,
+        total_vram_mib: Option<u64>,
+    ) -> Vec<String> {
+        if self != Role::Main || !backend.is_gpu() {
+            return Vec::new();
+        }
+        let has = |flag: &str| flags.iter().any(|f| f == flag);
+        if !has("--cpu-moe") || !has("--moe-cache-mib") {
+            return Vec::new();
+        }
+        let Some(cache_mib) = total_vram_mib.and_then(|vram| moe_cache_mib(model_id, vram)) else {
+            return Vec::new();
+        };
+        vec![
+            "--cpu-moe".into(),
+            "--moe-cache-mib".into(),
+            cache_mib.to_string(),
+        ]
     }
 }
 
@@ -298,7 +455,7 @@ struct InstallRecord {
     cuda_unverified: bool,
 }
 
-const PROBE_VERSION: u32 = 3;
+const PROBE_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -309,13 +466,21 @@ struct BackendChoice {
     device: Option<String>,
 }
 
-const CONDITIONAL_FLAGS: [&str; 6] = [
+const CONDITIONAL_FLAGS: [&str; 14] = [
     "--reasoning",
     "--cache-ram",
     "--no-ui",
     "--no-webui",
     "--jinja",
     "--swa-full",
+    "--kv-unified",
+    "--ubatch-size",
+    "--flash-attn",
+    "--cache-type-k",
+    "--cache-type-v",
+    "--spec-type",
+    "--cpu-moe",
+    "--moe-cache-mib",
 ];
 
 const CUDA_UNAVAILABLE: &str = "CUDA could not initialize with the matching runtime libraries. Check available GPU memory and the NVIDIA driver; newer PTX or driver features may require a driver update. Choose Vulkan or CPU if unsupported.";
@@ -323,13 +488,23 @@ const CUDA_UNAVAILABLE: &str = "CUDA could not initialize with the matching runt
 struct Installer {
     paths: LibraryPaths,
     preference: Mutex<String>,
+    unified_enabled: AtomicBool,
     active: Mutex<Option<LlamaBackend>>,
     devices: Mutex<HashMap<PathBuf, std::result::Result<GpuDevice, String>>>,
     devices_stale: AtomicBool,
     lock: Mutex<()>,
+    #[cfg(test)]
+    vulkan_loader_override: Mutex<Option<bool>>,
 }
 
 impl Installer {
+    fn vulkan_loader_available(&self) -> bool {
+        #[cfg(test)]
+        if let Some(present) = *self.vulkan_loader_override.lock() {
+            return present;
+        }
+        vulkan_loader_present()
+    }
     fn root(&self) -> PathBuf {
         self.paths.runtimes_dir().join("llama-cpp")
     }
@@ -431,6 +606,10 @@ impl Installer {
         self.preference.lock().trim().to_ascii_lowercase()
     }
 
+    fn unified_setting_enabled(&self) -> bool {
+        self.unified_enabled.load(Ordering::Acquire)
+    }
+
     fn cuda_ready(&self) -> bool {
         self.record(LlamaBackend::Cuda)
             .is_some_and(|(record, _)| !record.cuda_unverified)
@@ -447,7 +626,10 @@ impl Installer {
     fn accepts_backend(&self, backend: LlamaBackend) -> bool {
         match LlamaBackend::preference(&self.preference()) {
             Some(selected) if selected == backend => true,
-            _ => backend != LlamaBackend::Cuda && self.automatic(),
+            _ if backend != LlamaBackend::Cuda && self.automatic() => {
+                self.active.lock().is_none_or(|active| active == backend)
+            }
+            _ => false,
         }
     }
 
@@ -543,10 +725,10 @@ impl Installer {
                 serde_json::to_vec_pretty(&record)?,
             )?;
             if folder.exists() {
-                std::fs::remove_dir_all(&folder)
+                remove_dir_retrying(&folder, cancel)
                     .with_context(|| format!("replacing {}", folder.display()))?;
             }
-            std::fs::rename(&staging, &folder)
+            rename_retrying(&staging, &folder, cancel)
                 .with_context(|| format!("installing {}", folder.display()))?;
             let actual = asset.size
                 + cuda_build
@@ -624,6 +806,78 @@ impl Installer {
             .or_insert_with(|| probe_gpu(binary, backend).map_err(|err| format!("{err:#}")))
             .clone()
             .map_err(anyhow::Error::msg)
+    }
+
+    fn probe_vulkan_device(&self, binary: &Path) -> GpuProbe {
+        {
+            let mut devices = self.devices.lock();
+            if self.devices_stale.swap(false, Ordering::AcqRel) {
+                devices.clear();
+            }
+            if let Some(cached) = devices.get(binary) {
+                return match cached {
+                    Ok(device) => GpuProbe::Found(device.clone()),
+                    Err(reason) => GpuProbe::Unavailable(reason.clone()),
+                };
+            }
+        }
+        let outcome = probe_gpu_status(binary, LlamaBackend::Vulkan);
+        match &outcome {
+            GpuProbe::Found(device) => {
+                self.devices
+                    .lock()
+                    .insert(binary.to_path_buf(), Ok(device.clone()));
+            }
+            GpuProbe::Unavailable(reason) => {
+                self.devices
+                    .lock()
+                    .insert(binary.to_path_buf(), Err(reason.clone()));
+            }
+            GpuProbe::Transient(_) => {}
+        }
+        outcome
+    }
+
+    fn has_unvalidated_automatic_vulkan(&self) -> bool {
+        self.automatic()
+            && self.vulkan_loader_available()
+            && self.saved_choice().is_none()
+            && *self.active.lock() != Some(LlamaBackend::Vulkan)
+            && self.record(LlamaBackend::Vulkan).is_some()
+    }
+
+    fn needs_vulkan_recovery(&self) -> bool {
+        LlamaBackend::preference(&self.preference()).is_none()
+            && self.vulkan_loader_available()
+            && self.saved_choice().is_none()
+            && self.record(LlamaBackend::Vulkan).is_none()
+            && self.record(LlamaBackend::Cpu).is_some()
+    }
+
+    fn remove_unused_cpu_build(&self, cancel: &AtomicBool) {
+        let Some(cpu_asset) = asset(LlamaBackend::Cpu) else {
+            return;
+        };
+        let folder = self.folder(cpu_asset);
+        if !folder.exists() {
+            return;
+        }
+        let in_use = Role::ALL
+            .iter()
+            .filter_map(|role| read_marker(&self.paths, role.port()))
+            .filter(|marker| process::pid_alive(marker.pid))
+            .any(|marker| Path::new(&marker.binary_path).starts_with(&folder));
+        if in_use {
+            log::info!("llama.cpp: {} is still running", folder.display());
+            return;
+        }
+        match remove_dir_retrying(&folder, cancel) {
+            Ok(()) => log::info!("llama.cpp: removed {}", folder.display()),
+            Err(error) => log::warn!(
+                "llama.cpp: could not remove {}: {error:#}",
+                folder.display()
+            ),
+        }
     }
 
     fn launch_failed(&self, binary: &Path) {
@@ -736,56 +990,81 @@ impl Installer {
                 self.installed_or_fetched(active, allow_download, cancel, progress)?;
             return Ok((active, record, binary));
         }
-        let backend = match preference.as_str() {
-            "cpu" => LlamaBackend::Cpu,
-            "vulkan" => LlamaBackend::Vulkan,
-            _ => match self.saved_choice() {
-                Some(choice)
-                    if choice.backend != LlamaBackend::Cuda
-                        && self.record(choice.backend).is_some() =>
-                {
-                    choice.backend
+        if let Some(explicit) = match preference.as_str() {
+            "cpu" => Some(LlamaBackend::Cpu),
+            "vulkan" => Some(LlamaBackend::Vulkan),
+            _ => None,
+        } {
+            let (record, binary) =
+                self.installed_or_fetched(explicit, allow_download, cancel, progress)?;
+            *self.active.lock() = Some(explicit);
+            return Ok((explicit, record, binary));
+        }
+        if let Some(choice) = self.saved_choice()
+            && choice.backend != LlamaBackend::Cuda
+            && let Some((record, binary)) = self.record(choice.backend)
+        {
+            *self.active.lock() = Some(choice.backend);
+            return Ok((choice.backend, record, binary));
+        }
+        if !self.vulkan_loader_available() {
+            let (record, binary) =
+                self.installed_or_fetched(LlamaBackend::Cpu, allow_download, cancel, progress)?;
+            *self.active.lock() = Some(LlamaBackend::Cpu);
+            return Ok((LlamaBackend::Cpu, record, binary));
+        }
+        let vulkan = if allow_download {
+            match self.install(LlamaBackend::Vulkan, cancel, progress) {
+                Ok(installed) => Some(installed),
+                Err(error) if crate::error::is_cancelled(&error) => return Err(error),
+                Err(error) if is_missing_vulkan_library(&error) => {
+                    log::warn!(
+                        "llama.cpp Vulkan runtime could not load its Vulkan library ({error:#}); using the CPU build"
+                    );
+                    let (record, binary) = self.install(LlamaBackend::Cpu, cancel, progress)?;
+                    self.save_choice(LlamaBackend::Cpu, None);
+                    *self.active.lock() = Some(LlamaBackend::Cpu);
+                    return Ok((LlamaBackend::Cpu, record, binary));
                 }
-                _ if !vulkan_loader_present() => LlamaBackend::Cpu,
-                _ => {
-                    let vulkan = if allow_download {
-                        self.install(LlamaBackend::Vulkan, cancel, progress).ok()
-                    } else {
-                        self.record(LlamaBackend::Vulkan)
-                    };
-                    check_cancelled(cancel)?;
-                    match vulkan.as_ref().and_then(|(_, binary)| {
-                        match self.device(binary, LlamaBackend::Vulkan) {
-                            Ok(device) => Some(device),
-                            Err(error) => {
-                                log::warn!("llama.cpp Vulkan device detection failed: {error:#}");
-                                None
-                            }
-                        }
-                    }) {
-                        Some(device) => {
-                            log::info!("llama.cpp: using Vulkan on {}", device.name);
-                            self.save_choice(LlamaBackend::Vulkan, Some(device.name));
-                            LlamaBackend::Vulkan
-                        }
-                        None => {
-                            if vulkan.is_some() {
-                                log::info!("llama.cpp: no Vulkan GPU found; using the CPU build");
-                                self.save_choice(LlamaBackend::Cpu, None);
-                                if let Some(asset) = asset(LlamaBackend::Vulkan) {
-                                    let _ = std::fs::remove_dir_all(self.folder(asset));
-                                }
-                            }
-                            LlamaBackend::Cpu
-                        }
-                    }
+                Err(error) => {
+                    log::warn!("llama.cpp Vulkan runtime install failed: {error:#}");
+                    return Err(error);
                 }
-            },
+            }
+        } else {
+            self.record(LlamaBackend::Vulkan)
         };
-        let (record, binary) =
-            self.installed_or_fetched(backend, allow_download, cancel, progress)?;
-        *self.active.lock() = Some(backend);
-        Ok((backend, record, binary))
+        check_cancelled(cancel)?;
+        let Some((record, binary)) = vulkan else {
+            let (record, binary) =
+                self.installed_or_fetched(LlamaBackend::Cpu, false, cancel, progress)?;
+            return Ok((LlamaBackend::Cpu, record, binary));
+        };
+        match self.probe_vulkan_device(&binary) {
+            GpuProbe::Found(device) => {
+                log::info!("llama.cpp: using Vulkan on {}", device.name);
+                self.save_choice(LlamaBackend::Vulkan, Some(device.name));
+                *self.active.lock() = Some(LlamaBackend::Vulkan);
+                self.remove_unused_cpu_build(cancel);
+                Ok((LlamaBackend::Vulkan, record, binary))
+            }
+            GpuProbe::Unavailable(reason) => {
+                log::warn!("llama.cpp Vulkan device detection failed: {reason}");
+                log::info!("llama.cpp: no Vulkan GPU found; using the CPU build");
+                self.save_choice(LlamaBackend::Cpu, None);
+                if let Some(asset) = asset(LlamaBackend::Vulkan) {
+                    let _ = remove_dir_retrying(&self.folder(asset), cancel);
+                }
+                let (record, binary) =
+                    self.installed_or_fetched(LlamaBackend::Cpu, allow_download, cancel, progress)?;
+                *self.active.lock() = Some(LlamaBackend::Cpu);
+                Ok((LlamaBackend::Cpu, record, binary))
+            }
+            GpuProbe::Transient(reason) => {
+                log::warn!("llama.cpp Vulkan device check failed: {reason}");
+                Err(anyhow!(reason))
+            }
+        }
     }
 
     fn fall_back_to_cpu(&self) {
@@ -929,18 +1208,109 @@ fn missing_library_for(binary: &Path, code: Option<i32>, output: &str) -> Option
     missing_library(code, output, binary.parent().is_some_and(vc_runtime_found))
 }
 
-fn check_loads(binary: &Path) -> Result<()> {
-    let started = std::time::Instant::now();
-    let out = loop {
-        let mut command = server_command(binary);
-        command.arg("--version");
-        match process::run_capture(command, Duration::from_secs(20)) {
-            Err(error) if text_file_busy(&error) && started.elapsed().as_secs() < 2 => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            result => break result?,
+fn is_missing_vulkan_library(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("libvulkan.so.1")
+}
+
+fn transient_exec_busy(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn transient_fs_busy(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32 | 145))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn retry_io<T>(
+    is_transient: impl Fn(&std::io::Error) -> bool,
+    cancel: Option<&AtomicBool>,
+    max_wait: Duration,
+    initial_delay: Duration,
+    max_delay: Duration,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> Result<T> {
+    let started = Instant::now();
+    let mut delay = initial_delay;
+    loop {
+        if let Some(cancel) = cancel {
+            check_cancelled(cancel)?;
         }
-    };
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient(&error) && started.elapsed() < max_wait => {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2).min(max_delay);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn rename_retrying(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<()> {
+    retry_io(
+        transient_fs_busy,
+        Some(cancel),
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        Duration::from_millis(500),
+        || std::fs::rename(from, to),
+    )
+}
+
+fn remove_dir_retrying(path: &Path, cancel: &AtomicBool) -> Result<()> {
+    retry_io(
+        transient_fs_busy,
+        Some(cancel),
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        Duration::from_millis(500),
+        || match std::fs::remove_dir_all(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    )
+}
+
+fn run_server_capture(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<process::Captured> {
+    retry_io(
+        transient_exec_busy,
+        None,
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        Duration::from_millis(250),
+        || {
+            let mut command = server_command(binary);
+            command.args(args);
+            process::run_capture(command, timeout)
+        },
+    )
+}
+
+fn check_loads(binary: &Path) -> Result<()> {
+    let out = run_server_capture(binary, &["--version"], Duration::from_secs(20))?;
     let output = format!("{}\n{}", out.stdout, out.stderr);
     match missing_library_for(binary, out.status.and_then(|s| s.code()), &output) {
         Some(message) => Err(AiError::ServerStart(message).into()),
@@ -948,44 +1318,20 @@ fn check_loads(binary: &Path) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn text_file_busy(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(libc::ETXTBSY)
-}
-
-#[cfg(not(unix))]
-fn text_file_busy(_: &std::io::Error) -> bool {
-    false
-}
-
 fn probe_capabilities(binary: &Path) -> (String, Vec<String>) {
-    let version = process::run_capture(
-        {
-            let mut c = server_command(binary);
-            c.arg("--version");
-            c
-        },
-        Duration::from_secs(20),
-    )
-    .map(|out| {
-        format!("{}\n{}", out.stdout, out.stderr)
-            .lines()
-            .find(|l| l.contains("version"))
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    })
-    .unwrap_or_default();
-    let help = process::run_capture(
-        {
-            let mut c = server_command(binary);
-            c.arg("--help");
-            c
-        },
-        Duration::from_secs(20),
-    )
-    .map(|out| format!("{}\n{}", out.stdout, out.stderr))
-    .unwrap_or_default();
+    let version = run_server_capture(binary, &["--version"], Duration::from_secs(20))
+        .map(|out| {
+            format!("{}\n{}", out.stdout, out.stderr)
+                .lines()
+                .find(|l| l.contains("version"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    let help = run_server_capture(binary, &["--help"], Duration::from_secs(20))
+        .map(|out| format!("{}\n{}", out.stdout, out.stderr))
+        .unwrap_or_default();
     (version, supported_flags(&help))
 }
 
@@ -1029,27 +1375,65 @@ struct GpuDevice {
     name: String,
 }
 
-fn probe_gpu(binary: &Path, backend: LlamaBackend) -> Result<GpuDevice> {
-    let mut command = server_command(binary);
-    command.arg("--list-devices");
-    let out = process::run_capture(command, Duration::from_secs(30))?;
-    if !out.status.is_some_and(|s| s.success()) {
-        let output = format!("{}\n{}", out.stdout, out.stderr);
-        if let Some(message) =
-            missing_library_for(binary, out.status.and_then(|s| s.code()), &output)
-        {
-            return Err(anyhow!(message));
+impl GpuDevice {
+    fn total_vram_mib(&self) -> Option<u64> {
+        parse_vram_mib(&self.name).map(|(total, _)| total)
+    }
+}
+
+enum GpuProbe {
+    Found(GpuDevice),
+    Unavailable(String),
+    Transient(String),
+}
+
+fn probe_gpu_status(binary: &Path, backend: LlamaBackend) -> GpuProbe {
+    let out = match run_server_capture(binary, &["--list-devices"], Duration::from_secs(30)) {
+        Ok(out) => out,
+        Err(error) => {
+            return GpuProbe::Transient(format!(
+                "{} device detection could not start: {error:#}",
+                backend.label()
+            ));
         }
-        return Err(anyhow!(
-            "{} device detection failed or timed out: {}",
+    };
+    let Some(status) = out.status else {
+        return GpuProbe::Transient(format!(
+            "{} device detection timed out: {}",
+            backend.label(),
+            out.stderr.chars().take(1000).collect::<String>()
+        ));
+    };
+    let output = format!("{}\n{}", out.stdout, out.stderr);
+    if !status.success() {
+        if let Some(message) = missing_library_for(binary, status.code(), &output) {
+            return if backend == LlamaBackend::Vulkan && message.contains("libvulkan.so.1") {
+                GpuProbe::Unavailable(message)
+            } else {
+                GpuProbe::Transient(message)
+            };
+        }
+        return GpuProbe::Transient(format!(
+            "{} device detection failed: {}",
             backend.label(),
             out.stderr.chars().take(1000).collect::<String>()
         ));
     }
-    parse_gpu_devices(&format!("{}\n{}", out.stdout, out.stderr), backend)
-        .into_iter()
-        .next()
-        .with_context(|| format!("llama.cpp reported no usable {} GPU. Choose another backend or check the GPU driver. {}", backend.label(), out.stderr.chars().take(1000).collect::<String>()))
+    match parse_gpu_devices(&output, backend).into_iter().next() {
+        Some(device) => GpuProbe::Found(device),
+        None => GpuProbe::Unavailable(format!(
+            "llama.cpp reported no usable {} GPU. Choose another backend or check the GPU driver. {}",
+            backend.label(),
+            out.stderr.chars().take(1000).collect::<String>()
+        )),
+    }
+}
+
+fn probe_gpu(binary: &Path, backend: LlamaBackend) -> Result<GpuDevice> {
+    match probe_gpu_status(binary, backend) {
+        GpuProbe::Found(device) => Ok(device),
+        GpuProbe::Unavailable(reason) | GpuProbe::Transient(reason) => Err(anyhow!(reason)),
+    }
 }
 
 fn parse_gpu_devices(output: &str, backend: LlamaBackend) -> Vec<GpuDevice> {
@@ -1214,17 +1598,33 @@ struct Running {
     child: Option<Child>,
     borrowed: bool,
     model_path: PathBuf,
+    projector_path: Option<PathBuf>,
     model_id: String,
     binary: PathBuf,
     token: String,
     tail: Arc<Mutex<OutputTail>>,
     backend: LlamaBackend,
+    unified: bool,
 }
 
 enum Phase {
     Stopped,
     Starting,
+    Stopping,
     Running(Box<Running>),
+}
+
+struct StoppingGuard<'a>(&'a ServerInner);
+
+impl Drop for StoppingGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        if matches!(state.phase, Phase::Stopping) {
+            state.phase = Phase::Stopped;
+        }
+        drop(state);
+        self.0.changed.notify_all();
+    }
 }
 
 struct ServerState {
@@ -1232,7 +1632,7 @@ struct ServerState {
     leases: usize,
     held_open: usize,
     idle_since: Option<Instant>,
-    desired: Option<(String, PathBuf)>,
+    desired: Option<(String, PathBuf, Option<PathBuf>)>,
 }
 
 struct ServerInner {
@@ -1252,6 +1652,7 @@ pub struct ServerStatus {
     pub leases: usize,
     pub pid: Option<u32>,
     pub backend: Option<LlamaBackend>,
+    pub unified: bool,
 }
 
 #[derive(Clone)]
@@ -1265,6 +1666,7 @@ pub struct Lease {
     token: String,
     model_id: String,
     model_path: PathBuf,
+    backend: LlamaBackend,
     held_open: bool,
 }
 
@@ -1291,6 +1693,10 @@ impl Lease {
 
     pub fn model_path(&self) -> &Path {
         &self.model_path
+    }
+
+    pub fn backend(&self) -> LlamaBackend {
+        self.backend
     }
 
     pub fn mark_unreachable(&self) {
@@ -1361,21 +1767,24 @@ impl LlamaServer {
 
     pub fn set_model(&self, entry: &ModelEntry) {
         let path = catalog::model_path(&self.inner.installer.paths, entry);
-        self.inner.state.lock().desired = Some((entry.id.to_string(), path));
+        self.inner.state.lock().desired = Some((entry.id.to_string(), path, None));
     }
 
     pub fn lease(&self) -> Result<Lease> {
         let desired = {
             let state = self.inner.state.lock();
             match &state.phase {
-                Phase::Running(running) => {
-                    Some((running.model_id.clone(), running.model_path.clone()))
-                }
+                Phase::Running(running) => Some((
+                    running.model_id.clone(),
+                    running.model_path.clone(),
+                    running.projector_path.clone(),
+                )),
                 _ => state.desired.clone(),
             }
         };
-        let (id, path) = desired.ok_or(AiError::NoModel)?;
-        self.inner.lease_path(&id, &path, false)
+        let (id, path, projector) = desired.ok_or(AiError::NoModel)?;
+        self.inner
+            .lease_path(&id, &path, projector.as_deref(), false)
     }
 
     pub fn lease_model(&self, entry: &ModelEntry) -> Result<Lease> {
@@ -1386,14 +1795,29 @@ impl LlamaServer {
         self.lease_entry(entry, true)
     }
 
+    pub fn lease_files(
+        &self,
+        model_id: &str,
+        model_path: &Path,
+        projector_path: Option<&Path>,
+    ) -> Result<Lease> {
+        self.inner.state.lock().desired = Some((
+            model_id.to_string(),
+            model_path.to_path_buf(),
+            projector_path.map(Path::to_path_buf),
+        ));
+        self.inner
+            .lease_path(model_id, model_path, projector_path, false)
+    }
+
     fn lease_entry(&self, entry: &ModelEntry, held_open: bool) -> Result<Lease> {
         let paths = &self.inner.installer.paths;
         if !catalog::verify_downloaded(paths, entry)? {
             return Err(AiError::ModelMissing(entry.display_name.into()).into());
         }
         let path = catalog::model_path(paths, entry);
-        self.inner.state.lock().desired = Some((entry.id.to_string(), path.clone()));
-        self.inner.lease_path(entry.id, &path, held_open)
+        self.inner.state.lock().desired = Some((entry.id.to_string(), path.clone(), None));
+        self.inner.lease_path(entry.id, &path, None, held_open)
     }
 
     pub fn stop(&self) {
@@ -1402,6 +1826,23 @@ impl LlamaServer {
             self.inner.stop_running(*running);
         }
         self.inner.changed.notify_all();
+    }
+
+    pub fn stop_if_idle(&self) -> bool {
+        let running = {
+            let mut state = self.inner.state.lock();
+            if state.leases > 0 || !matches!(state.phase, Phase::Running(_)) {
+                return false;
+            }
+            state.idle_since = None;
+            match std::mem::replace(&mut state.phase, Phase::Stopping) {
+                Phase::Running(running) => running,
+                _ => unreachable!(),
+            }
+        };
+        let _guard = StoppingGuard(&self.inner);
+        self.inner.stop_running(*running);
+        true
     }
 
     pub fn status(&self) -> ServerStatus {
@@ -1418,15 +1859,35 @@ impl LlamaServer {
             leases: state.leases,
             pid: running.map(|r| r.pid),
             backend: running.map(|r| r.backend),
+            unified: running.is_some_and(|r| r.unified),
         }
     }
 }
 
 impl ServerInner {
+    fn expects_unified_for_backend(
+        &self,
+        backend: LlamaBackend,
+        projector_path: Option<&Path>,
+    ) -> bool {
+        if projector_path.is_some()
+            || inferd::cli_role_name(self.role).is_none()
+            || !inferd::unified_enabled_with_setting(self.installer.unified_setting_enabled())
+            || inferd::find_inferd_binary(&self.installer.paths).is_none()
+        {
+            return false;
+        }
+        self.installer
+            .record(backend)
+            .and_then(|(_, binary)| binary.parent().map(Path::to_path_buf))
+            .is_some_and(|dir| inferd::find_libllama_in_dir(&dir).is_some())
+    }
+
     fn lease_path(
         self: &Arc<Self>,
         model_id: &str,
         model_path: &Path,
+        projector_path: Option<&Path>,
         held_open: bool,
     ) -> Result<Lease> {
         enum Next {
@@ -1443,7 +1904,14 @@ impl ServerInner {
             let next = match &mut state.phase {
                 Phase::Running(running)
                     if running.model_path == model_path
-                        && self.installer.accepts_backend(running.backend) =>
+                        && running.projector_path.as_deref() == projector_path
+                        && (task_open
+                            || (self.installer.accepts_backend(running.backend)
+                                && running.unified
+                                    == self.expects_unified_for_backend(
+                                        running.backend,
+                                        projector_path,
+                                    ))) =>
                 {
                     let alive = match running.child.as_mut() {
                         Some(child) => matches!(child.try_wait(), Ok(None)),
@@ -1451,7 +1919,7 @@ impl ServerInner {
                     };
                     if alive { Next::Lease } else { Next::Forget }
                 }
-                Phase::Starting => Next::Wait,
+                Phase::Starting | Phase::Stopping => Next::Wait,
                 Phase::Running(running) if task_open => Next::Held(running.model_id.clone()),
                 Phase::Running(_) if busy => Next::Wait,
                 _ => Next::Start,
@@ -1470,6 +1938,7 @@ impl ServerInner {
                         token: running.token.clone(),
                         model_id: running.model_id.clone(),
                         model_path: running.model_path.clone(),
+                        backend: running.backend,
                         held_open,
                     });
                 }
@@ -1496,7 +1965,7 @@ impl ServerInner {
                     if let Phase::Running(running) = previous {
                         self.stop_running(*running);
                     }
-                    let started = self.start(model_id, model_path);
+                    let started = self.start(model_id, model_path, projector_path);
                     state = self.state.lock();
                     let result = match started {
                         Ok(running) => {
@@ -1509,6 +1978,7 @@ impl ServerInner {
                                 token: running.token.clone(),
                                 model_id: running.model_id.clone(),
                                 model_path: running.model_path.clone(),
+                                backend: running.backend,
                                 held_open,
                             };
                             state.phase = Phase::Running(Box::new(running));
@@ -1527,23 +1997,54 @@ impl ServerInner {
         }
     }
 
-    fn start(&self, model_id: &str, model_path: &Path) -> Result<Running> {
+    fn start(
+        &self,
+        model_id: &str,
+        model_path: &Path,
+        projector_path: Option<&Path>,
+    ) -> Result<Running> {
         let installer = &self.installer;
         let never = AtomicBool::new(false);
         let allow_download = self.role.downloads_runtime() && installer.preference() != "cuda";
         let (backend, record, binary) =
             installer.resolve(allow_download, &never, &mut |_, _| {})?;
-        match self.launch(model_id, model_path, backend, &record, &binary) {
+        match self.launch(
+            model_id,
+            model_path,
+            projector_path,
+            backend,
+            &record,
+            &binary,
+        ) {
             Ok(running) => Ok(running),
-            Err(err) if backend == LlamaBackend::Vulkan && installer.automatic() => {
+            Err(err)
+                if backend == LlamaBackend::Vulkan
+                    && installer.automatic()
+                    && should_fall_back_to_cpu_after_launch(&err) =>
+            {
                 log::warn!(
-                    "llama-server {} failed on Vulkan ({err:#}); falling back to the CPU build",
+                    "llama-server {} failed on Vulkan ({err:#}); trying the CPU build",
                     self.role.label()
                 );
+                let (cpu_record, cpu_binary) = {
+                    let _guard = installer.lock.lock();
+                    installer.installed_or_fetched(
+                        LlamaBackend::Cpu,
+                        allow_download,
+                        &never,
+                        &mut |_, _| {},
+                    )?
+                };
+                let running = self.launch(
+                    model_id,
+                    model_path,
+                    projector_path,
+                    LlamaBackend::Cpu,
+                    &cpu_record,
+                    &cpu_binary,
+                )?;
                 installer.fall_back_to_cpu();
-                let (backend, record, binary) =
-                    installer.resolve(allow_download, &never, &mut |_, _| {})?;
-                self.launch(model_id, model_path, backend, &record, &binary)
+                Ok(running)
             }
             Err(err) => {
                 if backend == LlamaBackend::Cuda {
@@ -1558,17 +2059,36 @@ impl ServerInner {
         &self,
         model_id: &str,
         model_path: &Path,
+        projector_path: Option<&Path>,
         backend: LlamaBackend,
         record: &InstallRecord,
         binary: &Path,
     ) -> Result<Running> {
         let paths = &self.installer.paths;
-        let mut extra_args = self.role.extra_args(&record.flags);
-        extra_args.extend(
-            self.role
-                .projector_args(&catalog::model_path(paths, catalog::projector_entry())),
-        );
-        let context = self.role.context_tokens();
+        let mut extra_args = self.role.extra_args(&record.flags, backend);
+        extra_args.extend(self.role.model_spec_args(&record.flags, model_id));
+        let default_projector = (self.role == Role::MediaEmbedder)
+            .then(|| catalog::model_path(paths, catalog::projector_entry()));
+        if let Some(projector) = projector_path.or(default_projector.as_deref()) {
+            extra_args.extend(self.role.projector_args(projector));
+        } else if self.role == Role::QwenAsr {
+            return Err(AiError::ModelMissing(format!("{model_id} audio encoder")).into());
+        }
+        let context = self.role.context_tokens_for(backend);
+        let inferd_binary = if projector_path.is_none()
+            && inferd::cli_role_name(self.role).is_some()
+            && inferd::unified_enabled_with_setting(self.installer.unified_setting_enabled())
+            && binary
+                .parent()
+                .is_some_and(|dir| inferd::find_libllama_in_dir(dir).is_some())
+        {
+            inferd::find_inferd_binary(paths)
+        } else {
+            None
+        };
+        let expected_unified = inferd_binary.is_some();
+        let expected_binary = inferd_binary.as_deref().unwrap_or(binary);
+        let mut detected_vram_mib: Option<u64> = None;
         if backend == LlamaBackend::Cuda {
             if let Some(marker) = read_marker(paths, self.port)
                 && marker.gpu_offloaded
@@ -1580,21 +2100,62 @@ impl ServerInner {
                 && valid_cuda_device_id(&device)
             {
                 let mut expected = extra_args.clone();
-                expected.extend(cuda_launch_args(&device));
-                if let Some(running) =
-                    self.reclaim(model_id, model_path, binary, context, &expected, backend)?
+                if self.role == Role::Main
+                    && large_moe_profile(model_id).is_some()
+                    && let Some(cache) = marker_moe_cache_args(&marker.extra_args)
                 {
+                    expected.extend(cache);
+                }
+                expected.extend(cuda_launch_args(&device));
+                if let Some(running) = self.reclaim(
+                    model_id,
+                    model_path,
+                    projector_path,
+                    expected_binary,
+                    context,
+                    &expected,
+                    backend,
+                    expected_unified,
+                )? {
                     return Ok(running);
                 }
             }
             let device = self.installer.device(binary, backend).context(
                 "CUDA found no usable GPU. Press Check again under Settings → Models → llama.cpp, or choose Automatic, Vulkan or CPU.",
             )?;
+            detected_vram_mib = device.total_vram_mib();
+            extra_args.extend(self.role.moe_cache_args(
+                &record.flags,
+                backend,
+                model_id,
+                detected_vram_mib,
+            ));
             extra_args.extend(cuda_launch_args(&device.id));
+        } else if backend == LlamaBackend::Vulkan {
+            detected_vram_mib = self
+                .installer
+                .device(binary, backend)
+                .ok()
+                .and_then(|device| device.total_vram_mib());
+            if self.role == Role::Main && large_moe_profile(model_id).is_some() {
+                extra_args.extend(self.role.moe_cache_args(
+                    &record.flags,
+                    backend,
+                    model_id,
+                    detected_vram_mib,
+                ));
+            }
         }
-        if let Some(running) =
-            self.reclaim(model_id, model_path, binary, context, &extra_args, backend)?
-        {
+        if let Some(running) = self.reclaim(
+            model_id,
+            model_path,
+            projector_path,
+            expected_binary,
+            context,
+            &extra_args,
+            backend,
+            expected_unified,
+        )? {
             return Ok(running);
         }
         if std::net::TcpListener::bind(("127.0.0.1", self.port)).is_err() {
@@ -1605,37 +2166,71 @@ impl ServerInner {
             .into());
         }
         let token = new_token();
-        let mut args: Vec<String> = vec![
-            "-m".into(),
-            model_path.to_string_lossy().into_owned(),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            self.port.to_string(),
-            "-c".into(),
-            context.to_string(),
-            "-ngl".into(),
-            "99".into(),
-        ];
-        if record.flags.iter().any(|f| f == "--jinja") || record.flags.is_empty() {
-            args.push("--jinja".into());
+        let unified_plan = inferd_binary.as_deref().and_then(|inferd_bin| {
+            inferd::build_role_launch_plan(
+                self.role,
+                paths,
+                binary,
+                model_id,
+                model_path,
+                self.port,
+                context,
+                &token,
+                inferd_bin,
+                detected_vram_mib,
+            )
+        });
+        let launched_unified = unified_plan.is_some();
+        let (launched_binary, mut command) = if let Some(plan) = unified_plan {
+            let mut cmd = Command::new(&plan.binary);
+            cmd.current_dir(&plan.lib_dir);
+            let extra = if cuda::is_runtime_dir(&plan.lib_dir) {
+                cuda::library_dirs()
+            } else {
+                Vec::new()
+            };
+            configure_library_path(&mut cmd, &plan.lib_dir, extra);
+            cmd.args(&plan.args);
+            (plan.binary, cmd)
+        } else {
+            let mut args: Vec<String> = vec![
+                "-m".into(),
+                model_path.to_string_lossy().into_owned(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                self.port.to_string(),
+                "-c".into(),
+                context.to_string(),
+                "-ngl".into(),
+                "99".into(),
+            ];
+            if record.flags.iter().any(|f| f == "--jinja") || record.flags.is_empty() {
+                args.push("--jinja".into());
+            }
+            if record.flags.iter().any(|f| f == "--no-ui") {
+                args.push("--no-ui".into());
+            } else if record.flags.iter().any(|f| f == "--no-webui") {
+                args.push("--no-webui".into());
+            }
+            args.extend(["--api-key".into(), token.clone()]);
+            args.extend(extra_args.iter().cloned());
+            let mut cmd = server_command(binary);
+            cmd.args(&args);
+            (binary.to_path_buf(), cmd)
+        };
+        for (key, value) in self.role.env_vars() {
+            command.env(key, value);
         }
-        if record.flags.iter().any(|f| f == "--no-ui") {
-            args.push("--no-ui".into());
-        } else if record.flags.iter().any(|f| f == "--no-webui") {
-            args.push("--no-webui".into());
-        }
-        args.extend(["--api-key".into(), token.clone()]);
-        args.extend(extra_args.iter().cloned());
-
-        let mut command = server_command(binary);
         command
-            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let mut child = process::spawn_tied(command).map_err(|err| {
-            AiError::ServerStart(format!("could not run {}: {err}", binary.display()))
+            AiError::ServerStart(format!(
+                "could not run {}: {err}",
+                launched_binary.display()
+            ))
         })?;
         let pid = child.id();
         let tail = Arc::new(Mutex::new(OutputTail::default()));
@@ -1661,7 +2256,7 @@ impl ServerInner {
             &ServerMarker {
                 pid,
                 port: self.port,
-                binary_path: binary.to_string_lossy().into_owned(),
+                binary_path: launched_binary.to_string_lossy().into_owned(),
                 model_path: model_path.to_string_lossy().into_owned(),
                 context_tokens: context,
                 extra_args: extra_args.clone(),
@@ -1671,7 +2266,12 @@ impl ServerInner {
             },
         );
         log::info!(
-            "llama-server {} starting pid={pid} port={} model={} backend={}",
+            "{} {} starting pid={pid} port={} model={} backend={}",
+            if launched_binary == binary {
+                "llama-server"
+            } else {
+                "lokalbot-inferd"
+            },
             self.role.label(),
             self.port,
             model_path
@@ -1753,11 +2353,13 @@ impl ServerInner {
                     child: Some(child),
                     borrowed: false,
                     model_path: model_path.to_path_buf(),
+                    projector_path: projector_path.map(Path::to_path_buf),
                     model_id: model_id.to_string(),
-                    binary: binary.to_path_buf(),
+                    binary: launched_binary,
                     token,
                     tail,
                     backend,
+                    unified: launched_unified,
                 });
             }
         }
@@ -1770,14 +2372,17 @@ impl ServerInner {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reclaim(
         &self,
         model_id: &str,
         model_path: &Path,
+        projector_path: Option<&Path>,
         binary: &Path,
         context: u32,
         extra_args: &[String],
         backend: LlamaBackend,
+        unified: bool,
     ) -> Result<Option<Running>> {
         let paths = &self.installer.paths;
         let Some(mut marker) = read_marker(paths, self.port) else {
@@ -1824,11 +2429,13 @@ impl ServerInner {
                 child: None,
                 borrowed: owner_alive,
                 model_path: model_path.to_path_buf(),
+                projector_path: projector_path.map(Path::to_path_buf),
                 model_id: model_id.to_string(),
                 binary: binary.to_path_buf(),
                 token: marker.authentication_token,
                 tail,
                 backend,
+                unified,
             }));
         }
         if owner_alive {
@@ -1880,29 +2487,76 @@ impl ServerInner {
     }
 
     fn reap_if_idle(&self) {
-        let mut state = self.state.lock();
-        let idle = state.leases == 0
-            && matches!(state.phase, Phase::Running(_))
-            && state
-                .idle_since
-                .is_some_and(|since| since.elapsed() >= self.role.idle_timeout());
-        if !idle {
-            return;
-        }
-        let phase = std::mem::replace(&mut state.phase, Phase::Stopped);
-        state.idle_since = None;
-        drop(state);
-        if let Phase::Running(running) = phase {
-            log::info!("llama-server {} idle; unloading", self.role.label());
-            self.stop_running(*running);
-        }
-        self.changed.notify_all();
+        let running = {
+            let mut state = self.state.lock();
+            let should_stop = state.leases == 0
+                && match &state.phase {
+                    Phase::Running(running) => {
+                        let timed_out = state
+                            .idle_since
+                            .is_some_and(|since| since.elapsed() >= self.role.idle_timeout());
+                        let mode_changed = running.unified
+                            != self.expects_unified_for_backend(
+                                running.backend,
+                                running.projector_path.as_deref(),
+                            )
+                            || !self.installer.accepts_backend(running.backend);
+                        timed_out || mode_changed
+                    }
+                    _ => false,
+                };
+            if !should_stop {
+                return;
+            }
+            state.idle_since = None;
+            match std::mem::replace(&mut state.phase, Phase::Stopping) {
+                Phase::Running(running) => running,
+                _ => return,
+            }
+        };
+        let _guard = StoppingGuard(self);
+        log::info!("llama-server {} idle; unloading", self.role.label());
+        self.stop_running(*running);
     }
+}
+
+fn should_fall_back_to_cpu_after_launch(err: &anyhow::Error) -> bool {
+    if matches!(
+        err.downcast_ref::<AiError>(),
+        Some(AiError::ModelMissing(_))
+    ) {
+        return false;
+    }
+    let text = format!("{err:#}");
+    !(text.contains("port ") && text.contains("already in use")
+        || text.contains("another LokalBot instance is using port")
+        || text.contains("Microsoft Visual C++ Redistributable")
+        || text.contains("libgomp.so.1"))
 }
 
 fn valid_cuda_device_id(id: &str) -> bool {
     id.strip_prefix("CUDA")
         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn marker_moe_cache_args(args: &[String]) -> Option<Vec<String>> {
+    let idx = args.iter().position(|arg| arg == "--cpu-moe")?;
+    if args.get(idx + 1).map(String::as_str) != Some("--moe-cache-mib") {
+        return None;
+    }
+    let mib = args.get(idx + 2)?;
+    if mib
+        .parse::<u64>()
+        .ok()
+        .is_some_and(|v| v >= MIN_MOE_CACHE_MIB)
+    {
+        return Some(vec![
+            "--cpu-moe".into(),
+            "--moe-cache-mib".into(),
+            mib.clone(),
+        ]);
+    }
+    None
 }
 
 fn cuda_launch_args(device: &str) -> Vec<String> {
@@ -1928,7 +2582,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 struct Shared {
     installer: Arc<Installer>,
-    servers: [LlamaServer; 4],
+    servers: [LlamaServer; 5],
     reaper: std::sync::Once,
 }
 
@@ -1970,10 +2624,13 @@ impl RuntimeManager {
         let installer = Arc::new(Installer {
             paths,
             preference: Mutex::new(settings.llama_backend.clone()),
+            unified_enabled: AtomicBool::new(settings.unified_inference_enabled),
             active: Mutex::new(None),
             devices: Mutex::new(HashMap::new()),
             devices_stale: AtomicBool::new(false),
             lock: Mutex::new(()),
+            #[cfg(test)]
+            vulkan_loader_override: Mutex::new(None),
         });
         let server = |role: Role| LlamaServer {
             inner: Arc::new(ServerInner {
@@ -1995,6 +2652,7 @@ impl RuntimeManager {
             server(Role::Embedder),
             server(Role::Autocomplete),
             server(Role::MediaEmbedder),
+            server(Role::QwenAsr),
         ];
         Self {
             shared: Arc::new(Shared {
@@ -2027,6 +2685,21 @@ impl RuntimeManager {
         }
     }
 
+    pub fn set_unified_inference_enabled(&self, enabled: bool) {
+        let previous = self
+            .shared
+            .installer
+            .unified_enabled
+            .swap(enabled, Ordering::AcqRel);
+        if inferd::unified_enabled_with_setting(previous)
+            != inferd::unified_enabled_with_setting(enabled)
+        {
+            for role in [Role::Main, Role::Embedder, Role::Autocomplete] {
+                self.server(role).stop_if_idle();
+            }
+        }
+    }
+
     pub fn ensure_runtime(
         &self,
         settings: &Settings,
@@ -2048,7 +2721,9 @@ impl RuntimeManager {
     }
 
     pub fn update_pending(&self) -> bool {
-        self.usable_backend().is_none() && self.shared.installer.other_build_installed()
+        (self.usable_backend().is_none() && self.shared.installer.other_build_installed())
+            || self.shared.installer.has_unvalidated_automatic_vulkan()
+            || self.shared.installer.needs_vulkan_recovery()
     }
 
     pub fn has_other_builds(&self) -> bool {
@@ -2069,7 +2744,9 @@ impl RuntimeManager {
     }
 
     pub fn remove_other_builds(&self) -> bool {
-        if self.usable_backend().is_none() {
+        if self.usable_backend().is_none()
+            || self.shared.installer.has_unvalidated_automatic_vulkan()
+        {
             return false;
         }
         let installer = &self.shared.installer;
@@ -2140,6 +2817,7 @@ impl RuntimeManager {
 
     fn automatic_backend(&self) -> Option<String> {
         let installer = &self.shared.installer;
+        let skip_unvalidated_vulkan = installer.has_unvalidated_automatic_vulkan();
         let candidates = [
             *installer.active.lock(),
             installer.saved_choice().map(|c| c.backend),
@@ -2148,7 +2826,10 @@ impl RuntimeManager {
             .into_iter()
             .flatten()
             .chain([LlamaBackend::Vulkan, LlamaBackend::Cpu])
-            .filter(|backend| *backend != LlamaBackend::Cuda)
+            .filter(|backend| {
+                *backend != LlamaBackend::Cuda
+                    && !(skip_unvalidated_vulkan && *backend == LlamaBackend::Vulkan)
+            })
             .find(|backend| installer.record(*backend).is_some())
             .map(|backend| backend.label().to_string())
     }
@@ -2158,6 +2839,18 @@ impl RuntimeManager {
             .status()
             .backend
             .or(*self.shared.installer.active.lock())
+    }
+
+    pub fn main_supports_parallel_unified_kv(&self) -> bool {
+        let Some(backend) = self.active_backend() else {
+            return false;
+        };
+        backend.is_gpu()
+            && self
+                .shared
+                .installer
+                .record(backend)
+                .is_some_and(|(record, _)| record.flags.iter().any(|f| f == "--kv-unified"))
     }
 
     pub fn installed_version(&self) -> Option<String> {
@@ -2270,6 +2963,20 @@ impl RuntimeManager {
         self.lease(Role::Autocomplete, model)
     }
 
+    pub fn qwen_asr_server(
+        &self,
+        model_id: &str,
+        model_path: &Path,
+        projector_path: &Path,
+    ) -> Result<Lease> {
+        if !catalog::looks_like_gguf(model_path) || !catalog::looks_like_gguf(projector_path) {
+            return Err(AiError::ModelMissing(model_id.into()).into());
+        }
+        self.start_reaper();
+        self.server(Role::QwenAsr)
+            .lease_files(model_id, model_path, Some(projector_path))
+    }
+
     pub fn lease(&self, role: Role, model: &ModelEntry) -> Result<Lease> {
         self.start_reaper();
         self.server(role).lease_model(model)
@@ -2286,7 +2993,23 @@ mod tests {
         assert_eq!(Role::Embedder.release_port(), 17_873);
         assert_eq!(Role::Autocomplete.release_port(), 17_874);
         assert_eq!(Role::MediaEmbedder.release_port(), 17_875);
+        assert_eq!(Role::QwenAsr.release_port(), 17_877);
         assert_eq!(Role::MediaEmbedder.context_tokens(), 2_048);
+        assert_eq!(Role::QwenAsr.context_tokens(), 6_144);
+        assert_eq!(
+            Role::QwenAsr.context_tokens_for(LlamaBackend::Vulkan),
+            6_144
+        );
+        assert_eq!(Role::QwenAsr.context_tokens_for(LlamaBackend::Cuda), 6_144);
+        assert_eq!(Role::QwenAsr.context_tokens_for(LlamaBackend::Cpu), 2_048);
+        assert_eq!(
+            Role::QwenAsr.projector_args(Path::new("/m/p.gguf")),
+            ["--mmproj", "/m/p.gguf"]
+        );
+        assert_eq!(
+            Role::QwenAsr.env_vars(),
+            [("LLAMA_MEDIA_MARKER", crate::qwen_asr::MEDIA_MARKER)]
+        );
         assert_eq!(
             Role::MediaEmbedder.projector_args(Path::new("/m/p.gguf")),
             [
@@ -2305,12 +3028,94 @@ mod tests {
         );
         let all: Vec<String> = CONDITIONAL_FLAGS.iter().map(|f| f.to_string()).collect();
         assert_eq!(
-            Role::Main.extra_args(&all),
-            ["--cache-ram", "2048", "--reasoning", "auto"]
+            Role::QwenAsr.extra_args(&all, LlamaBackend::Vulkan),
+            [
+                "--parallel",
+                "3",
+                "--ubatch-size",
+                "2048",
+                "--cache-ram",
+                "0"
+            ]
         );
-        assert_eq!(Role::Main.extra_args(&[]), Vec::<String>::new());
         assert_eq!(
-            Role::Embedder.extra_args(&[]),
+            Role::QwenAsr.extra_args(&all, LlamaBackend::Cpu),
+            [
+                "--parallel",
+                "1",
+                "--ubatch-size",
+                "2048",
+                "--cache-ram",
+                "0"
+            ]
+        );
+        assert_eq!(
+            Role::Main.extra_args(&all, LlamaBackend::Vulkan),
+            [
+                "--parallel",
+                "2",
+                "--kv-unified",
+                "--ubatch-size",
+                "2048",
+                "--cache-ram",
+                "2048",
+                "--cache-type-k",
+                "q8_0",
+                "--cache-type-v",
+                "q8_0",
+                "--flash-attn",
+                "on",
+                "--reasoning",
+                "auto"
+            ]
+        );
+        assert_eq!(
+            Role::Main.model_spec_args(&all, "qwen4-35b-a3b"),
+            ["--spec-type", "ngram-mod"]
+        );
+        assert!(
+            Role::Main
+                .model_spec_args(&all, "qwen3.5-4b-lokalbot-v4")
+                .is_empty()
+        );
+        assert!(
+            Role::Autocomplete
+                .model_spec_args(&all, "qwen4-35b-a3b")
+                .is_empty()
+        );
+        assert!(
+            Role::Main
+                .moe_cache_args(&all, LlamaBackend::Cuda, "qwen4-35b-a3b", Some(24_576))
+                .is_empty()
+        );
+        assert_eq!(
+            Role::Main.moe_cache_args(&all, LlamaBackend::Cuda, "qwen4-35b-a3b", Some(16_384)),
+            ["--cpu-moe", "--moe-cache-mib", "10752"]
+        );
+        assert_eq!(
+            Role::Main.moe_cache_args(&all, LlamaBackend::Vulkan, "qwen4-35b-a3b", Some(8_176)),
+            ["--cpu-moe", "--moe-cache-mib", "2560"]
+        );
+        assert!(
+            Role::Main
+                .moe_cache_args(&all, LlamaBackend::Cpu, "qwen4-35b-a3b", Some(8_176))
+                .is_empty()
+        );
+        assert_eq!(
+            parse_vram_mib("NVIDIA RTX 4090 (24000 MiB, 23000 MiB free)"),
+            Some((24_000, 23_000))
+        );
+        assert_eq!(
+            parse_vram_mib("AMD Radeon RX 6600 XT (RADV NAVI23) (8176 MiB, 7900 MiB free)"),
+            Some((8_176, 7_900))
+        );
+        assert_eq!(parse_vram_mib("NVIDIA RTX 4090"), None);
+        assert_eq!(
+            Role::Main.extra_args(&[], LlamaBackend::Vulkan),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            Role::Embedder.extra_args(&[], LlamaBackend::Vulkan),
             [
                 "--embeddings",
                 "-b",
@@ -2322,7 +3127,23 @@ mod tests {
             ]
         );
         assert_eq!(
-            Role::Autocomplete.extra_args(&all),
+            Role::Autocomplete.extra_args(&all, LlamaBackend::Vulkan),
+            [
+                "--parallel",
+                "1",
+                "--cache-ram",
+                "512",
+                "--swa-full",
+                "--flash-attn",
+                "off"
+            ]
+        );
+        assert_eq!(
+            Role::Autocomplete.extra_args(&all, LlamaBackend::Cuda),
+            ["--parallel", "1", "--cache-ram", "512", "--swa-full"]
+        );
+        assert_eq!(
+            Role::Autocomplete.extra_args(&all, LlamaBackend::Cpu),
             ["--parallel", "1", "--cache-ram", "512", "--swa-full"]
         );
     }
@@ -2342,7 +3163,7 @@ mod tests {
             assert!(
                 asset
                     .url()
-                    .starts_with("https://github.com/ggml-org/llama.cpp/releases/download/b12613/")
+                    .starts_with("https://github.com/ggml-org/llama.cpp/releases/download/b12977/")
             );
             assert!(asset.name.contains(asset.tag));
         }
@@ -2350,13 +3171,25 @@ mod tests {
 
     #[test]
     fn help_flags_match_whole_options_only() {
-        let help = "-rea,   --reasoning [on|off|auto]  use reasoning\n  --reasoning-budget N\n --cache-ram, -cram N\n --jinja\n";
+        let help = "-rea,   --reasoning [on|off|auto]  use reasoning\n  --reasoning-budget N\n --cache-ram, -cram N\n --jinja\n -ub, --ubatch-size N\n -fa, --flash-attn [on|off|auto]\n -kvu, --kv-unified, --no-kv-unified\n -ctk, --cache-type-k TYPE\n -ctv, --cache-type-v TYPE\n --spec-type none,ngram-mod\n -cmoe, --cpu-moe\n --moe-cache-mib N\n";
         assert_eq!(
             supported_flags(help),
-            ["--reasoning", "--cache-ram", "--jinja"]
+            [
+                "--reasoning",
+                "--cache-ram",
+                "--jinja",
+                "--kv-unified",
+                "--ubatch-size",
+                "--flash-attn",
+                "--cache-type-k",
+                "--cache-type-v",
+                "--spec-type",
+                "--cpu-moe",
+                "--moe-cache-mib"
+            ]
         );
         assert_eq!(
-            supported_flags("--reasoning-budget N\n--no-webui-x"),
+            supported_flags("--reasoning-budget N\n--no-webui-x\n--kv-unified-per-slot N"),
             Vec::<String>::new()
         );
     }
@@ -2597,7 +3430,7 @@ mod tests {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
-            if !run.as_ref().is_err_and(text_file_busy) {
+            if !run.as_ref().is_err_and(transient_exec_busy) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -2653,7 +3486,7 @@ mod tests {
     #[test]
     fn folder_and_archive_names_give_their_build() {
         for (name, build) in [
-            ("b12613-ubuntu-x64", Some("b12613")),
+            ("b12977-ubuntu-x64", Some("b12977")),
             ("b11669-win-cuda-13.4-x64", Some("b11669")),
             ("llama-b11669-bin-ubuntu-x64.tar.gz", Some("b11669")),
             ("llama-b11669-bin-ubuntu-x64.tar.gz.part", Some("b11669")),
@@ -3055,6 +3888,7 @@ mod tests {
         let Err(error) = server.launch(
             "test",
             Path::new("test.gguf"),
+            None,
             LlamaBackend::Cpu,
             &record,
             &binary,
@@ -3079,11 +3913,13 @@ mod tests {
                     child: None,
                     borrowed: true,
                     model_path: path,
+                    projector_path: None,
                     model_id: model.id.to_string(),
                     binary: PathBuf::new(),
                     token: "t".into(),
                     tail: Default::default(),
                     backend: LlamaBackend::Cpu,
+                    unified: false,
                 })),
                 leases: 0,
                 held_open: 0,
@@ -3104,9 +3940,11 @@ mod tests {
         let loaded_path = catalog::model_path(manager.paths(), loaded);
         let other_path = catalog::model_path(manager.paths(), other);
 
-        let task = server.lease_path(loaded.id, &loaded_path, true).unwrap();
+        let task = server
+            .lease_path(loaded.id, &loaded_path, None, true)
+            .unwrap();
         let asked = Instant::now();
-        let Err(refused) = server.lease_path(other.id, &other_path, false) else {
+        let Err(refused) = server.lease_path(other.id, &other_path, None, false) else {
             panic!("the model changed under an open task");
         };
         assert!(
@@ -3120,7 +3958,11 @@ mod tests {
                 loaded.display_name
             )
         );
-        drop(server.lease_path(loaded.id, &loaded_path, false).unwrap());
+        drop(
+            server
+                .lease_path(loaded.id, &loaded_path, None, false)
+                .unwrap(),
+        );
         assert_eq!(server.state.lock().held_open, 1);
         drop(task);
         let state = server.state.lock();
@@ -3175,7 +4017,7 @@ mod tests {
             let error = manager
                 .server(role)
                 .inner
-                .start("test", Path::new("missing.gguf"))
+                .start("test", Path::new("missing.gguf"), None)
                 .err()
                 .unwrap();
             assert!(
@@ -3281,7 +4123,7 @@ mod tests {
         let folder = fixture_record(&inner.installer, LlamaBackend::Cuda, Some("system"));
         let record: InstallRecord =
             serde_json::from_slice(&std::fs::read(folder.join("install.json")).unwrap()).unwrap();
-        let mut args = Role::Autocomplete.extra_args(&record.flags);
+        let mut args = Role::Autocomplete.extra_args(&record.flags, record.backend);
         args.extend(cuda_launch_args("CUDA0"));
         write_marker(
             manager.paths(),
@@ -3305,6 +4147,7 @@ mod tests {
         let result = server.launch(
             "test",
             Path::new("test.gguf"),
+            None,
             LlamaBackend::Cuda,
             &record,
             &binary,
@@ -3414,10 +4257,12 @@ mod tests {
             .reclaim(
                 "m",
                 Path::new("/nonexistent/m.gguf"),
+                None,
                 Path::new("/nonexistent/llama-server"),
                 32_768,
                 &[],
                 LlamaBackend::Cpu,
+                false,
             )
             .unwrap();
         assert!(reclaimed.is_none());
@@ -3439,8 +4284,574 @@ mod tests {
             ),
             "{err}"
         );
+        let qwen_err = manager
+            .qwen_asr_server(
+                "qwen3-asr-1.7b-lokalbot-v3",
+                &dir.path().join("missing-decoder.gguf"),
+                &dir.path().join("missing-projector.gguf"),
+            )
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                qwen_err.downcast_ref::<AiError>(),
+                Some(AiError::ModelMissing(_))
+            ),
+            "{qwen_err}"
+        );
         assert!(!dir.path().join("runtimes").exists());
         assert_eq!(manager.installed_backend(), None);
         assert!(manager.statuses().iter().all(|s| !s.running));
+    }
+
+    #[test]
+    fn main_supports_parallel_unified_kv_requires_gpu_and_probed_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
+        assert!(!manager.main_supports_parallel_unified_kv());
+
+        let vulkan_folder = fixture_record(&manager.shared.installer, LlamaBackend::Vulkan, None);
+        *manager.shared.installer.active.lock() = Some(LlamaBackend::Vulkan);
+        assert!(!manager.main_supports_parallel_unified_kv());
+
+        let mut record: InstallRecord =
+            serde_json::from_slice(&std::fs::read(vulkan_folder.join("install.json")).unwrap())
+                .unwrap();
+        record.flags.push("--kv-unified".into());
+        std::fs::write(
+            vulkan_folder.join("install.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(manager.main_supports_parallel_unified_kv());
+
+        let cpu_folder = fixture_record(&manager.shared.installer, LlamaBackend::Cpu, None);
+        let mut cpu_record: InstallRecord =
+            serde_json::from_slice(&std::fs::read(cpu_folder.join("install.json")).unwrap())
+                .unwrap();
+        cpu_record.flags.push("--kv-unified".into());
+        std::fs::write(
+            cpu_folder.join("install.json"),
+            serde_json::to_vec(&cpu_record).unwrap(),
+        )
+        .unwrap();
+        *manager.shared.installer.active.lock() = Some(LlamaBackend::Cpu);
+        assert!(!manager.main_supports_parallel_unified_kv());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_vulkan_install_does_not_silently_downgrade_to_cpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            llama_backend: "auto".into(),
+            ..Settings::default()
+        };
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &settings);
+        let installer = &manager.shared.installer;
+        *installer.vulkan_loader_override.lock() = Some(true);
+        let root = installer.root();
+        let older = older_install(&root, "ubuntu-vulkan-x64");
+        std::fs::write(
+            root.join("backend.json"),
+            br#"{"build":"b12110","backend":"vulkan","device":"AMD Radeon RX 6600 XT (8176 MiB, 7378 MiB free)"}"#,
+        )
+        .unwrap();
+
+        let downloads = root.join(".downloads");
+        let vulkan = asset(LlamaBackend::Vulkan).unwrap();
+        seed_archive(&downloads, vulkan, &[("unrelated-file", b"broken")]);
+        let cpu = asset(LlamaBackend::Cpu).unwrap();
+        let cpu_server = "#!/bin/sh\necho 'version: test'\n";
+        seed_archive(&downloads, cpu, &[(SERVER_BINARY, cpu_server.as_bytes())]);
+
+        let err = manager
+            .install_for_built_in_models(&settings, &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(SERVER_BINARY), "{err:#}");
+        assert!(installer.record(LlamaBackend::Cpu).is_none());
+        assert!(manager.update_pending());
+        assert!(!manager.remove_other_builds());
+        assert!(older.exists());
+        assert_eq!(
+            installer.remembered_choice().unwrap().backend,
+            LlamaBackend::Vulkan
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn automatic_recovers_unconfirmed_cpu_install_when_vulkan_is_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            llama_backend: "auto".into(),
+            ..Settings::default()
+        };
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &settings);
+        let installer = &manager.shared.installer;
+        *installer.vulkan_loader_override.lock() = Some(true);
+        let cpu_folder = fixture_record(installer, LlamaBackend::Cpu, None);
+        std::fs::write(
+            installer.root().join("backend.json"),
+            br#"{"build":"b12110","backend":"vulkan","device":"AMD Radeon RX 6600 XT (8176 MiB, 7378 MiB free)"}"#,
+        )
+        .unwrap();
+
+        assert!(manager.update_pending());
+
+        let never = AtomicBool::new(false);
+        let (borrowed, _, _) = installer
+            .resolve(false, &never, &mut |_, _| panic!("background download"))
+            .unwrap();
+        assert_eq!(borrowed, LlamaBackend::Cpu);
+        assert_eq!(*installer.active.lock(), None);
+
+        let vulkan = asset(LlamaBackend::Vulkan).unwrap();
+        let vk_server = "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n  Vulkan0: AMD Radeon RX 6600 XT (8176 MiB, 7378 MiB free)\\n'\nelse\n  echo 'version: test'\nfi\n";
+        seed_archive(
+            &installer.root().join(".downloads"),
+            vulkan,
+            &[(SERVER_BINARY, vk_server.as_bytes())],
+        );
+
+        manager
+            .install_for_built_in_models(&settings, &never, &mut |_, _| {})
+            .unwrap();
+
+        assert_eq!(manager.usable_backend().as_deref(), Some("Vulkan"));
+        assert_eq!(manager.installed_backend().as_deref(), Some("Vulkan"));
+        assert!(!manager.update_pending());
+        assert!(!installer.accepts_backend(LlamaBackend::Cpu));
+        assert!(installer.accepts_backend(LlamaBackend::Vulkan));
+        assert_eq!(
+            installer.saved_choice().unwrap().backend,
+            LlamaBackend::Vulkan
+        );
+        assert!(!cpu_folder.exists());
+
+        let confirmed_dir = tempfile::tempdir().unwrap();
+        let confirmed = RuntimeManager::new(LibraryPaths::new(confirmed_dir.path()), &settings);
+        *confirmed.shared.installer.vulkan_loader_override.lock() = Some(true);
+        fixture_record(&confirmed.shared.installer, LlamaBackend::Cpu, None);
+        confirmed
+            .shared
+            .installer
+            .save_choice(LlamaBackend::Cpu, None);
+        assert!(!confirmed.update_pending());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn vulkan_without_usable_gpu_falls_back_to_cpu_and_saves_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            llama_backend: "auto".into(),
+            ..Settings::default()
+        };
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &settings);
+        let installer = &manager.shared.installer;
+        *installer.vulkan_loader_override.lock() = Some(true);
+
+        let downloads = installer.root().join(".downloads");
+        let vulkan = asset(LlamaBackend::Vulkan).unwrap();
+        let llvmpipe_server = "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n  Vulkan0: llvmpipe (LLVM 17.0.6, 256 bits) (64000 MiB, 64000 MiB free)\\n'\nelse\n  echo 'version: test'\nfi\n";
+        seed_archive(
+            &downloads,
+            vulkan,
+            &[(SERVER_BINARY, llvmpipe_server.as_bytes())],
+        );
+        let cpu = asset(LlamaBackend::Cpu).unwrap();
+        let cpu_server = "#!/bin/sh\necho 'version: test'\n";
+        seed_archive(&downloads, cpu, &[(SERVER_BINARY, cpu_server.as_bytes())]);
+
+        manager
+            .install_for_built_in_models(&settings, &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap();
+
+        assert_eq!(manager.usable_backend().as_deref(), Some("CPU"));
+        assert!(installer.record(LlamaBackend::Vulkan).is_none());
+        assert!(!installer.folder(vulkan).exists());
+        assert_eq!(installer.saved_choice().unwrap().backend, LlamaBackend::Cpu);
+        assert!(!manager.update_pending());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_vulkan_library_falls_back_to_cpu_while_missing_gomp_errors() {
+        let vulkan = asset(LlamaBackend::Vulkan).unwrap();
+        let cpu = asset(LlamaBackend::Cpu).unwrap();
+        let cpu_server = "#!/bin/sh\necho 'version: test'\n";
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            llama_backend: "auto".into(),
+            ..Settings::default()
+        };
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &settings);
+        let installer = &manager.shared.installer;
+        *installer.vulkan_loader_override.lock() = Some(true);
+        let downloads = installer.root().join(".downloads");
+        let missing_vk = "#!/bin/sh\necho \"$0: error while loading shared libraries: libvulkan.so.1: cannot open shared object file: No such file or directory\" >&2\nexit 127\n";
+        seed_archive(
+            &downloads,
+            vulkan,
+            &[(SERVER_BINARY, missing_vk.as_bytes())],
+        );
+        seed_archive(&downloads, cpu, &[(SERVER_BINARY, cpu_server.as_bytes())]);
+
+        manager
+            .install_for_built_in_models(&settings, &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(manager.usable_backend().as_deref(), Some("CPU"));
+        assert_eq!(installer.saved_choice().unwrap().backend, LlamaBackend::Cpu);
+
+        let gomp_dir = tempfile::tempdir().unwrap();
+        let gomp_manager = RuntimeManager::new(LibraryPaths::new(gomp_dir.path()), &settings);
+        let gomp_installer = &gomp_manager.shared.installer;
+        *gomp_installer.vulkan_loader_override.lock() = Some(true);
+        let gomp_downloads = gomp_installer.root().join(".downloads");
+        seed_archive(
+            &gomp_downloads,
+            vulkan,
+            &[(SERVER_BINARY, MISSING_GOMP_SERVER.as_bytes())],
+        );
+        seed_archive(
+            &gomp_downloads,
+            cpu,
+            &[(SERVER_BINARY, cpu_server.as_bytes())],
+        );
+
+        let err = gomp_manager
+            .install_for_built_in_models(&settings, &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("libgomp.so.1"), "{err:#}");
+        assert!(gomp_installer.record(LlamaBackend::Cpu).is_none());
+    }
+
+    #[test]
+    fn transient_io_retry_recovers_and_honors_cancellation() {
+        let mut attempts = 0u32;
+        let value = retry_io(
+            |err| err.kind() == std::io::ErrorKind::PermissionDenied,
+            Some(&AtomicBool::new(false)),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "locked",
+                    ))
+                } else {
+                    Ok(42)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+
+        let mut non_transient = 0u32;
+        let err = retry_io(
+            |err| err.kind() == std::io::ErrorKind::PermissionDenied,
+            Some(&AtomicBool::new(false)),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            || -> std::io::Result<()> {
+                non_transient += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(non_transient, 1);
+        assert!(err.to_string().contains("missing"));
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = retry_io(
+            |_| true,
+            Some(&cancel),
+            Duration::from_secs(2),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            || -> std::io::Result<()> { panic!("ran after cancel") },
+        )
+        .unwrap_err();
+        assert!(crate::error::is_cancelled(&cancelled));
+    }
+
+    #[test]
+    fn vulkan_launch_fallback_skips_non_vulkan_errors() {
+        assert!(!should_fall_back_to_cpu_after_launch(
+            &AiError::ModelMissing("Qwen".into()).into()
+        ));
+        assert!(!should_fall_back_to_cpu_after_launch(
+            &AiError::ServerStart(
+                "port 17872 is already in use. Close the other LokalBot instance or local server and try again".into()
+            )
+            .into()
+        ));
+        assert!(!should_fall_back_to_cpu_after_launch(
+            &AiError::ServerStart(
+                "another LokalBot instance is using port 17872 with a different model".into()
+            )
+            .into()
+        ));
+        assert!(!should_fall_back_to_cpu_after_launch(
+            &AiError::ServerStart(MISSING_GOMP.into()).into()
+        ));
+        assert!(should_fall_back_to_cpu_after_launch(
+            &AiError::ServerStart("llama-server exited during startup: ggml_vulkan error".into())
+                .into()
+        ));
+    }
+
+    #[test]
+    fn unconfirmed_cpu_build_marks_update_pending_only_on_auto_with_vulkan_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            llama_backend: "auto".into(),
+            ..Settings::default()
+        };
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &settings);
+        let installer = &manager.shared.installer;
+        fixture_record(installer, LlamaBackend::Cpu, None);
+
+        *installer.vulkan_loader_override.lock() = Some(false);
+        assert!(!manager.update_pending());
+
+        *installer.vulkan_loader_override.lock() = Some(true);
+        assert!(manager.update_pending());
+
+        let (borrowed, _, _) = installer
+            .resolve(false, &AtomicBool::new(false), &mut |_, _| {
+                panic!("background download")
+            })
+            .unwrap();
+        assert_eq!(borrowed, LlamaBackend::Cpu);
+        assert_eq!(*installer.active.lock(), None);
+
+        manager.set_backend_preference("cpu");
+        assert!(!manager.update_pending());
+
+        manager.set_backend_preference("cuda");
+        assert!(!manager.update_pending());
+
+        manager.set_backend_preference("auto");
+        assert!(manager.update_pending());
+
+        installer.save_choice(LlamaBackend::Cpu, None);
+        assert!(!manager.update_pending());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn crashed_vulkan_device_probe_keeps_update_pending_and_preserves_older_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            llama_backend: "auto".into(),
+            ..Settings::default()
+        };
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &settings);
+        let installer = &manager.shared.installer;
+        *installer.vulkan_loader_override.lock() = Some(true);
+        let root = installer.root();
+        let older = older_install(&root, "ubuntu-vulkan-x64");
+        std::fs::write(
+            root.join("backend.json"),
+            br#"{"build":"b12110","backend":"vulkan","device":"AMD Radeon RX 6600 XT (8176 MiB, 7378 MiB free)"}"#,
+        )
+        .unwrap();
+
+        let downloads = root.join(".downloads");
+        let vulkan = asset(LlamaBackend::Vulkan).unwrap();
+        let crashing_probe = "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  echo 'vulkan crash' >&2\n  exit 1\nfi\necho 'version: test'\n";
+        seed_archive(
+            &downloads,
+            vulkan,
+            &[(SERVER_BINARY, crashing_probe.as_bytes())],
+        );
+        let cpu = asset(LlamaBackend::Cpu).unwrap();
+        let cpu_server = "#!/bin/sh\necho 'version: test'\n";
+        seed_archive(&downloads, cpu, &[(SERVER_BINARY, cpu_server.as_bytes())]);
+
+        let err = manager
+            .install_for_built_in_models(&settings, &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Vulkan device detection failed"),
+            "{err:#}"
+        );
+        assert!(installer.record(LlamaBackend::Vulkan).is_some());
+        assert!(installer.record(LlamaBackend::Cpu).is_none());
+        assert_eq!(manager.usable_backend(), None);
+        assert!(manager.update_pending());
+        assert!(!manager.remove_other_builds());
+        assert!(older.exists());
+        assert_eq!(
+            installer.remembered_choice().unwrap().backend,
+            LlamaBackend::Vulkan
+        );
+
+        let (_, binary) = installer.record(LlamaBackend::Vulkan).unwrap();
+        let working_probe = "#!/bin/sh\nif [ \"$1\" = \"--list-devices\" ]; then\n  printf 'Available devices:\\n  Vulkan0: AMD Radeon RX 6600 XT (8176 MiB, 7378 MiB free)\\n'\nelse\n  echo 'version: test'\nfi\n";
+        std::fs::write(&binary, working_probe.as_bytes()).unwrap();
+        wait_until_runnable(&binary);
+
+        manager
+            .install_for_built_in_models(&settings, &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(manager.usable_backend().as_deref(), Some("Vulkan"));
+        assert!(!manager.update_pending());
+        assert!(!manager.remove_other_builds());
+        assert!(!older.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_vulkan_library_does_not_persist_cpu_when_cpu_install_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            llama_backend: "auto".into(),
+            ..Settings::default()
+        };
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &settings);
+        let installer = &manager.shared.installer;
+        *installer.vulkan_loader_override.lock() = Some(true);
+        let root = installer.root();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("backend.json"),
+            br#"{"build":"b12110","backend":"vulkan","device":"AMD Radeon RX 6600 XT (8176 MiB, 7378 MiB free)"}"#,
+        )
+        .unwrap();
+
+        let downloads = root.join(".downloads");
+        let vulkan = asset(LlamaBackend::Vulkan).unwrap();
+        let missing_vk = "#!/bin/sh\necho \"$0: error while loading shared libraries: libvulkan.so.1: cannot open shared object file: No such file or directory\" >&2\nexit 127\n";
+        seed_archive(
+            &downloads,
+            vulkan,
+            &[(SERVER_BINARY, missing_vk.as_bytes())],
+        );
+        let cpu = asset(LlamaBackend::Cpu).unwrap();
+        seed_archive(&downloads, cpu, &[("unrelated-file", b"broken")]);
+
+        let err = manager
+            .install_for_built_in_models(&settings, &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(SERVER_BINARY), "{err:#}");
+        assert_eq!(installer.saved_choice(), None);
+        assert_eq!(
+            installer.remembered_choice().unwrap().backend,
+            LlamaBackend::Vulkan
+        );
+    }
+
+    #[test]
+    fn toggling_unified_inference_stops_idle_unified_roles_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
+        assert!(!manager.shared.installer.unified_setting_enabled());
+
+        let seed_running = |role: Role, leases: usize, unified: bool| {
+            let mut state = manager.server(role).inner.state.lock();
+            state.leases = leases;
+            state.phase = Phase::Running(Box::new(Running {
+                pid: std::process::id(),
+                child: None,
+                borrowed: true,
+                model_path: dir.path().join("model.gguf"),
+                projector_path: None,
+                model_id: "qwen3.5-4b".into(),
+                binary: PathBuf::new(),
+                token: "t".into(),
+                tail: Default::default(),
+                backend: LlamaBackend::Cpu,
+                unified,
+            }));
+        };
+
+        seed_running(Role::Main, 0, false);
+        seed_running(Role::Embedder, 1, false);
+        seed_running(Role::Autocomplete, 0, false);
+        seed_running(Role::QwenAsr, 0, false);
+
+        manager.set_unified_inference_enabled(true);
+        assert!(manager.shared.installer.unified_setting_enabled());
+        assert!(!manager.server(Role::Main).status().running);
+        assert!(!manager.server(Role::Autocomplete).status().running);
+        assert!(
+            manager.server(Role::Embedder).status().running,
+            "busy server finishes its active lease"
+        );
+        assert!(
+            manager.server(Role::QwenAsr).status().running,
+            "speech server stays on llama-server"
+        );
+    }
+
+    #[test]
+    fn stop_if_idle_preserves_starting_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
+        manager.server(Role::Main).inner.state.lock().phase = Phase::Starting;
+
+        assert!(!manager.server(Role::Main).stop_if_idle());
+        assert!(matches!(
+            manager.server(Role::Main).inner.state.lock().phase,
+            Phase::Starting
+        ));
+    }
+
+    #[test]
+    fn agent_held_model_reuses_same_model_after_unified_toggle_and_still_refuses_other_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
+        let cpu_folder = fixture_record(&manager.shared.installer, LlamaBackend::Cpu, None);
+        let lib_name = if cfg!(target_os = "macos") {
+            "libllama.dylib"
+        } else if cfg!(windows) {
+            "llama.dll"
+        } else {
+            "libllama.so"
+        };
+        std::fs::write(cpu_folder.join(lib_name), b"").unwrap();
+        let inferd_dir = manager.paths().runtimes_dir().join("lokalbot-inferd");
+        std::fs::create_dir_all(&inferd_dir).unwrap();
+        let inferd_name = if cfg!(windows) {
+            "lokalbot-inferd.exe"
+        } else {
+            "lokalbot-inferd"
+        };
+        std::fs::write(inferd_dir.join(inferd_name), b"").unwrap();
+
+        let loaded = catalog::entry("qwen3.5-4b").unwrap();
+        let other = catalog::entry("qwen3.5-0.8b").unwrap();
+        let server = running_server(&manager, loaded);
+        let loaded_path = catalog::model_path(manager.paths(), loaded);
+        let other_path = catalog::model_path(manager.paths(), other);
+
+        let task = server
+            .lease_path(loaded.id, &loaded_path, None, true)
+            .unwrap();
+        manager.set_unified_inference_enabled(true);
+        assert!(server.expects_unified_for_backend(LlamaBackend::Cpu, None));
+
+        let shared = server
+            .lease_path(loaded.id, &loaded_path, None, false)
+            .expect("same-model request should reuse Agent-held server");
+        drop(shared);
+
+        let Err(refused) = server.lease_path(other.id, &other_path, None, false) else {
+            panic!("different model must still be refused while Agent holds Main");
+        };
+        assert!(refused.to_string().contains(loaded.display_name));
+
+        drop(task);
+        server.reap_if_idle();
+        assert!(matches!(server.state.lock().phase, Phase::Stopped));
     }
 }

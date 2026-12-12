@@ -670,6 +670,19 @@ impl ThinkClient {
         }
     }
 
+    pub fn max_concurrent_notes_parts(&self) -> usize {
+        match &self.inner.backend {
+            Backend::BuiltIn { runtime, .. } if runtime.main_supports_parallel_unified_kv() => {
+                crate::runtime::MAIN_MAX_CONCURRENT_REQUESTS
+            }
+            Backend::Server {
+                dialect: Dialect::LlamaServer,
+                ..
+            } => crate::runtime::MAIN_MAX_CONCURRENT_REQUESTS,
+            _ => 1,
+        }
+    }
+
     pub fn checkpoint_identity(&self) -> String {
         match &self.inner.backend {
             Backend::BuiltIn { entry, .. } => format!("built-in|{}|{}", entry.id, entry.sha256),
@@ -1243,7 +1256,9 @@ impl ReasoningSupport {
         match id {
             "ministral-3-3b-instruct-2512" => Self::new(&[], Some(Off)),
             "lfm2.5-2.6b" => Self::new(&[Low, Medium, High], Some(High)),
-            "qwen3.5-4b" | "qwen3.6-35b-a3b" | "qwen3.6-27b" => Self::new(&adjustable, Some(High)),
+            "qwen3.5-4b" | "qwen3.6-35b-a3b" | "qwen3.6-27b" | "qwen4-35b-a3b" => {
+                Self::new(&adjustable, Some(High))
+            }
             "inkling-2-mini" => Self::new(&adjustable, Some(High)).taking_effort(),
             "qwen3.5-0.8b"
             | "qwen3.5-2b"
@@ -2949,7 +2964,9 @@ mod tests {
                 .max_tokens(1_000)
                 .reasoning(TaskReasoning::Off),
         ];
-        for entry in catalog::think_entries().filter(|e| e.id != "inkling-2-mini") {
+        for entry in catalog::all_entries()
+            .filter(|e| e.kind == catalog::ModelKind::Text && e.think && e.id != "inkling-2-mini")
+        {
             for level in [Automatic, Off, Low, Medium, High, Max] {
                 for request in &requests {
                     let body = llama_body(entry.id, level, request);
@@ -2972,6 +2989,7 @@ mod tests {
             ..Settings::default()
         };
         assert!(reasoning_template_takes_effort(&built_in("inkling-2-mini")));
+        assert!(!reasoning_template_takes_effort(&built_in("qwen4-35b-a3b")));
         assert!(!reasoning_template_takes_effort(&built_in(
             "qwen3.6-35b-a3b"
         )));
@@ -2990,6 +3008,7 @@ mod tests {
             |id: &str| ReasoningSupport::built_in(catalog::entry(id).unwrap()).default_level;
         for id in [
             "qwen3.5-4b",
+            "qwen4-35b-a3b",
             "qwen3.6-35b-a3b",
             "qwen3.6-27b",
             "lfm2.5-2.6b",

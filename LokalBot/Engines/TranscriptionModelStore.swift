@@ -136,7 +136,11 @@ struct TranscriptionModelStore {
             }
         case .cohere:
             return requiredFilesPresent(
-                at: cohereDirectory(environment: environment),
+                at: cohereDirectory(.cohereTranscribeCoreml, environment: environment),
+                requiredFiles: ModelNames.CohereTranscribe.requiredModelsV2)
+        case .cohere2Nano:
+            return requiredFilesPresent(
+                at: cohereDirectory(.cohereTranscribe2NanoCoreml, environment: environment),
                 requiredFiles: ModelNames.CohereTranscribe.requiredModels)
         case .funASRNano:
             return (try? FunASRNanoModel.load(directory: funASRNanoDirectory)) != nil
@@ -194,7 +198,9 @@ struct TranscriptionModelStore {
         case .whisperLarge:
             whisperModelDirectories(environment: environment)
         case .cohere:
-            [cohereDirectory(environment: environment)]
+            [cohereDirectory(.cohereTranscribeCoreml, environment: environment)]
+        case .cohere2Nano:
+            [cohereDirectory(.cohereTranscribe2NanoCoreml, environment: environment)]
         case .funASRNano:
             []
         case .senseVoice:
@@ -214,9 +220,8 @@ struct TranscriptionModelStore {
         environment.fluidAudioModelsRoot.appendingPathComponent(repo.folderName, isDirectory: true)
     }
 
-    private static func cohereDirectory(environment: Environment) -> URL {
-        environment.fluidAudioRoot.appendingPathComponent(Repo.cohereTranscribeCoreml.folderName,
-                                                          isDirectory: true)
+    private static func cohereDirectory(_ repo: Repo, environment: Environment) -> URL {
+        environment.fluidAudioRoot.appendingPathComponent(repo.folderName, isDirectory: true)
     }
 
     private static func onnxDirectory(folderName: String, environment: Environment) -> URL {

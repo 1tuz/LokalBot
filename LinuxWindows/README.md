@@ -21,14 +21,14 @@ More screenshots of both apps are in [docs/screenshots](docs/screenshots).
 | Feature | Linux | Windows | Notes |
 | --- | --- | --- | --- |
 | Meetings: record mic + system audio | ✓ (the meeting app's own streams, else the PulseAudio/PipeWire monitor) | ✓ (process loopback on build 20348+, else WASAPI loopback) | No bot joins the call. Quitting saves a recording first; recording won't start with under 1 GB free. Tracks are 16 kHz WAV files; meetings recorded on macOS (AAC `.m4a`) play and transcribe too. A recording cut short by a crash or power loss is closed at its last audio when LokalBot starts again, then processed as usual. |
-| On-device transcription | ✓ | ✓ | sherpa-onnx: Qwen3-ASR 0.6B by default; Parakeet v3 and v2, SenseVoice, GigaAM Russian and Whisper turbo optional, or a transcription server you approve. Speakers are separated with pyannote segmentation and TitaNet embeddings. |
+| On-device transcription | ✓ | ✓ | llama.cpp (Vulkan, experimental CUDA or CPU): Qwen3-ASR 1.7B (LokalBot v3) by default, Qwen3-ASR 0.6B (LokalBot v1) in Lightweight, and stock Qwen3-ASR 1.7B; sherpa-onnx: Parakeet v3 and v2, Whisper turbo, SenseVoice, GigaAM Russian and legacy Qwen3-ASR 0.6B, or a transcription server you approve. Speakers are separated with pyannote segmentation and TitaNet embeddings. |
 | Notes, actions, decisions, day digest, project notes, follow-up drafts | ✓ | ✓ | The macOS prompts, run by the built-in llama.cpp server (Vulkan, experimental CUDA or CPU), Ollama, an OpenAI-compatible server you approve, or your own ChatGPT, Claude, Antigravity, or Gemini plan (see [Think providers](#think-providers)). Follow-ups are written only by a model on your computer, and LokalBot never sends them. |
 | Ask with citations | ✓ | ✓ | As on macOS, the model looks things up with tools (search, list and read meetings, action items, screen text, app activity) and answers once it has enough; each citation must match a source a tool returned. A Think model running on the CPU, or one with a context window under 16K tokens, instead gets the relevant meetings found first (keyword and meaning search) and answers in one turn. |
 | Keyword and meaning search, Quick Recall | ✓ | ✓ | SQLite FTS5 plus EmbeddingGemma vectors, kept up to date in the background; Ask's result list fuses keyword and meaning matches by meeting, and saved screens can be found by what they show. Quick Recall opens from its system-wide shortcut or Ctrl+K inside LokalBot: it lists meetings, screens, files and agent notes three of each, runs every app command, and answers Ctrl+Return questions in place with numbered sources. |
 | Day memory (app and window activity) | X11, Hyprland, Sway, KDE; GNOME with the Window Calls extension | ✓ | Window titles are cleared after the retention window set in Settings → Screen & activity. |
 | Screen context (visible text, optional encrypted screenshots) | X11; Sway and Hyprland with `grim`; other Wayland desktops through the screenshot portal when it can capture just the active window | ✓ | Off until you choose it in Settings → Screen & activity. Text comes from accessibility (AT-SPI, UI Automation) and on-device OCR in your app and system languages: the recognizer built into Windows, or Tesseract on Linux, with ocrs as the fallback for Latin letters. Any download is offered in that same setting and starts only when you ask. Screenshots are AES-GCM encrypted with a key in the system credential store. |
 | Dictation (hold a shortcut, speak, release) | X11; on Wayland, KDE Plasma and GNOME 48 or later take the shortcut from LokalBot through the desktop's shortcuts portal, which may ask you to confirm it; on other Wayland desktops bind a key to `lokalbot dictate` in your compositor | ✓ | Transcribe inserts what you said; Compose rewrites it with the Think model. Pastes at the cursor, or copies to the clipboard and says why when it cannot. Players pause while you dictate and resume afterwards. On X11 and Windows the shortcut can be two modifier keys alone. |
-| Meeting detection | ✓ (PulseAudio source outputs) | ✓ (WASAPI capture sessions and UI Automation) | Asks with a notification by default. Windows recognizes Yandex Telemost and MTS Link in the browser and in their desktop clients, plus the native eXpress client. Under Settings → Meetings, **Detect other browser calls** enables microphone-based detection for other sites, and **Additional call apps** lets you choose an application file and remove it from detection later. |
+| Meeting detection | ✓ (PulseAudio source outputs) | ✓ (WASAPI capture sessions and UI Automation) | Asks with a notification by default. Choosing **Record** there, or **Record automatically**, stops that recording when the same call ends. **Wait before stopping** is the delay after the call's own evidence disappears. The Record button does not follow the call. Any recording still stops after 15 minutes with no one talking. Windows recognizes Yandex Telemost and MTS Link in the browser and in their desktop clients, plus the native eXpress client. Under Settings → Meetings, **Detect other browser calls** enables microphone-based detection for other sites, and **Additional call apps** lets you choose an application file and remove it from detection later. |
 | System tray, launch at login | ✓ (StatusNotifierItem; GNOME needs the AppIndicator extension) | ✓ | |
 | `lokalbot-cli` + MCP for coding agents | ✓ | ✓ | Library access is read-only and off until you allow it in Settings → AI agents. Changing settings needs its own switch there, and anything that widens capture or sharing waits for your approval in the app. |
 | Signed automatic updates | ✓ (installed with `install.sh`, or run from the extracted folder) | ✓ (installed with the installer, or run from the extracted folder) | Checks GitHub daily; installs only when you choose Install and Relaunch. Package installs are told how to update with the package manager; other copies under `/usr`, `/opt` or Program Files are pointed at the download. On Windows, Installed apps (and winget) then shows the new version. |
@@ -53,8 +53,8 @@ More screenshots of both apps are in [docs/screenshots](docs/screenshots).
 ### NVIDIA CUDA (experimental)
 
 Settings → Models → Advanced → llama.cpp offers **CUDA (experimental)** on Linux x86_64 and
-Windows x64. It accelerates the built-in Think, search and autocomplete models;
-transcription and speaker separation still use their separate CPU engines.
+Windows x64. It accelerates the built-in Qwen3-ASR transcription, Think, search and autocomplete models;
+sherpa-onnx transcription models and speaker separation still use their separate CPU engines.
 
 Setup picks one of two pinned llama.cpp CUDA builds from the driver's CUDA
 version and each GPU's compute capability (read with `nvidia-smi`):
@@ -79,10 +79,10 @@ remains opt-in pending broader hardware validation and performance comparisons.
 LokalBot first tries compatible system CUDA libraries. If the CUDA backend cannot
 use them, it downloads the pinned CUDA runtime, cuBLAS and cuBLASLt libraries into
 its own runtime folder. You do not need the CUDA compiler or full toolkit. A fresh
-download is at most about 637 MB (CUDA 13.5) or 777 MB (CUDA 12.8) on Linux, and
-622 MB (CUDA 13.5) or 715 MB (CUDA 12.4) on Windows. Reusing system libraries
-reduces that to the server archive: about 215 MB for CUDA 13.5, 210 MB for
-CUDA 12.8 and 341 MB for CUDA 12.4, excluding models. Settings estimates the CUDA
+download is at most about 646 MB (CUDA 13.5) or 786 MB (CUDA 12.8) on Linux, and
+630 MB (CUDA 13.5) or 731 MB (CUDA 12.4) on Windows. Reusing system libraries
+reduces that to the server archive: about 224 MB for CUDA 13.5, 219 MB for
+CUDA 12.8 and 358 MB for CUDA 12.4, excluding models. Settings estimates the CUDA
 13.5 size until setup has picked a build. Downloads are verified and an
 incomplete setup does not count as installed.
 

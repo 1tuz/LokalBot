@@ -175,6 +175,11 @@ impl ClientStore {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;",
         )?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "DROP TABLE IF EXISTS review_op_failures;
+             DELETE FROM records WHERE kind IN ('reviewDocument', 'reviewFollowUp');
+             DELETE FROM ops WHERE meeting_id LIKE 'review:%';",
+        )?;
         Ok(Self { db })
     }
 

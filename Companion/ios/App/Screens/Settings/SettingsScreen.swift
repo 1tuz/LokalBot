@@ -58,12 +58,18 @@ struct SettingsScreen: View {
                 Task { await session.removeThisDevice() }
             }
         } message: {
-            Text(session.mode == .sample ? "You'll return to the welcome screen." : removalMessage)
+            Text(session.mode == .sample ? sampleCloseMessage : removalMessage)
         }
         .sheet(isPresented: $showingPairing) { PairingScreen() }
         .task(id: session.revision) {
             storageBytes = CompanionStorage.usedBytes()
         }
+    }
+
+    private var sampleCloseMessage: String {
+        let held = session.recordings.filter(\.isOnlyCopy).count
+        guard held > 0 else { return "You'll return to the welcome screen." }
+        return "You'll return to the welcome screen. \(held) recording\(held == 1 ? "" : "s") saved on this device stay\(held == 1 ? "s" : "") until you pair or delete \(held == 1 ? "it" : "them")."
     }
 
     private var removalMessage: String {
@@ -99,7 +105,14 @@ struct SettingsScreen: View {
                 LabeledContent("Waiting to send", value: "\(session.status.pendingOps) change\(session.status.pendingOps == 1 ? "" : "s")")
             }
             Button {
-                Task { await session.syncNow() }
+                Task {
+                    await session.syncNow()
+                    if case .localNetworkDenied = await MacDiscovery().discover(browseSeconds: 1) {
+                        localNetworkDenied = true
+                    } else {
+                        localNetworkDenied = false
+                    }
+                }
             } label: {
                 HStack {
                     Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
@@ -120,9 +133,6 @@ struct SettingsScreen: View {
             Text("Paired Computer")
         } footer: {
             Text("Syncs on the same Wi-Fi, or from anywhere when both devices are on Tailscale. Your computer needs to be awake with sharing on.")
-        }
-        .task {
-            if case .localNetworkDenied = await MacDiscovery().discover(browseSeconds: 1) { localNetworkDenied = true }
         }
     }
 

@@ -8,8 +8,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Div, FontWeight, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, px,
+    AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use lokalbot_core::settings::{CotypingBackend, ModelDownloadSource, Settings, SummarizerBackend};
 
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::pages::settings::model_options::download_source_row;
 use crate::pages::settings::models::{
-    RUNTIME_ID, autocomplete_needs, model_bytes, model_name, models_in_use, size_label,
+    Preset, RUNTIME_ID, autocomplete_needs, model_bytes, model_name, models_in_use, size_label,
     speech_needs,
 };
 use crate::state::{AppData, AppEvent, DownloadProgress};
@@ -167,11 +167,14 @@ impl Plan {
         };
 
         let built_in_think = settings.summarizer_backend == SummarizerBackend::BuiltIn;
+        let mut transcribe_ids = speech_needs(settings);
+        let transcribe_needs_runtime = transcribe_ids.iter().any(|id| id == RUNTIME_ID);
+        transcribe_ids.retain(|id| id != RUNTIME_ID);
         let mut roles: Vec<(Role, String, Vec<String>)> = vec![
             (
                 Role::Transcribe,
                 model_name(&settings.transcription_model),
-                speech_needs(settings),
+                transcribe_ids,
             ),
             (
                 Role::Think,
@@ -215,12 +218,24 @@ impl Plan {
         if autocomplete_chosen {
             selected.push(Role::Autocomplete);
         }
-        if let Some((_, _, ids)) = roles.iter_mut().find(|(role, _, ids)| {
-            !ids.is_empty()
-                && selected.contains(role)
-                && matches!(role, Role::Think | Role::Search | Role::Autocomplete)
-        }) {
-            ids.push(RUNTIME_ID.to_string());
+        let runtime_target = roles
+            .iter()
+            .position(|(role, _, ids)| {
+                !ids.is_empty()
+                    && selected.contains(role)
+                    && matches!(role, Role::Think | Role::Search | Role::Autocomplete)
+            })
+            .or_else(|| {
+                transcribe_needs_runtime
+                    .then(|| {
+                        roles
+                            .iter()
+                            .position(|(role, _, ids)| !ids.is_empty() && *role == Role::Transcribe)
+                    })
+                    .flatten()
+            });
+        if let Some(index) = runtime_target {
+            roles[index].2.push(RUNTIME_ID.to_string());
         }
         for (_, _, ids) in &roles {
             for id in ids {
@@ -274,8 +289,8 @@ impl Plan {
                     size
                 } else {
                     match input.downloads.get(id.as_str()) {
-                        Some(d) if d.error.is_none() => {
-                            size * f64::from(d.fraction().clamp(0.0, 1.0))
+                        Some(d) if d.error.is_none() && d.total_bytes > 0 => {
+                            size * (d.done_bytes as f64 / d.total_bytes as f64).clamp(0.0, 1.0)
                         }
                         _ => 0.0,
                     }
@@ -506,17 +521,96 @@ impl Onboarding {
         self.start_download(cx);
     }
 
+    fn select_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        self.data.update(cx, |data, cx| {
+            data.update_settings(|settings| apply_preset(settings, preset), cx);
+        });
+        cx.notify();
+    }
+
+    fn preset_selector(
+        &self,
+        settings: &Settings,
+        installed: &[String],
+        screen_text: Option<&(String, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let lb = cx.lb().clone();
+        let active = selected_preset(settings);
+        let cards = Preset::ALL.into_iter().map(|preset| {
+            let is_selected = active == Some(preset);
+            let bytes = preset_download_bytes(
+                preset,
+                settings,
+                installed,
+                screen_text,
+                self.download.include_autocomplete,
+            );
+            let title = preset_option_label(preset, bytes);
+            let detail = lokalbot_i18n::tr(preset.subtitle());
+            let id = match preset {
+                Preset::Balanced => "onboarding-preset-recommended",
+                Preset::Lightweight => "onboarding-preset-lightweight",
+            };
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .rounded(px(10.))
+                .px(px(12.))
+                .py(px(10.))
+                .border_1()
+                .border_color(if is_selected {
+                    lb.accent_fill
+                } else {
+                    lb.group_stroke
+                })
+                .bg(if is_selected {
+                    lb.accent_fill.opacity(0.10)
+                } else {
+                    lb.group_fill
+                })
+                .child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(ty::BODY)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(lb.text)
+                                .child(title),
+                        )
+                        .child(quiet(detail, cx)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select_preset(preset, cx)))
+        });
+        h_flex().w_full().gap(px(10.)).children(cards)
+    }
+
     pub(super) fn render_download(&self, plan: &Plan, cx: &mut Context<Self>) -> Div {
         let lb = cx.lb().clone();
-        let (settings, installed) = {
+        let (settings, installed, screen_text) = {
             let data = self.data.read(cx);
-            (data.settings.clone(), data.models.installed.clone())
+            let screen_text = self
+                .draft
+                .reads_screen_text()
+                .then_some(data.models.screen_text.download)
+                .flatten()
+                .map(|d| (d.id.to_string(), d.bytes));
+            (
+                data.settings.clone(),
+                data.models.installed.clone(),
+                screen_text,
+            )
         };
         let microphone_allowed = self
             .access_rows(cx)
             .first()
             .is_some_and(|row| row.state == super::access::RowState::Allowed);
         let built_in = settings.summarizer_backend == SummarizerBackend::BuiltIn;
+        let preset_picker = (plan.phase == Phase::Before && built_in)
+            .then(|| self.preset_selector(&settings, &installed, screen_text.as_ref(), cx));
 
         let heading = match plan.phase {
             Phase::Before => heading(
@@ -585,6 +679,7 @@ impl Onboarding {
             .w_full()
             .gap(px(16.))
             .child(heading)
+            .children(preset_picker)
             .child(list)
             .when(shows_autocomplete, |this| {
                 this.child(div().px(px(2.)).child(quiet(autocomplete_disclosure(), cx)))
@@ -990,7 +1085,9 @@ impl Onboarding {
                 lokalbot_i18n::tr("Skip for now"),
                 {
                     let page = cx.entity();
-                    move |window, cx| page.update(cx, |this, cx| this.finish(false, window, cx))
+                    move |window, cx| {
+                        page.update(cx, |this, cx| this.finish(false, false, window, cx))
+                    }
                 },
                 cx,
             )),
@@ -1030,7 +1127,7 @@ impl Onboarding {
                     .primary()
                     .label(lokalbot_i18n::tr("Start using LokalBot"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.finish(opens_sample, window, cx)
+                        this.finish(opens_sample, true, window, cx)
                     })),
             )
         }
@@ -1091,6 +1188,58 @@ fn setup_downloads(
     let mut seen = HashSet::new();
     extra.retain(|id| !meeting.contains(id) && seen.insert(id.clone()));
     SetupDownloads { meeting, extra }
+}
+
+fn apply_preset(settings: &mut Settings, preset: Preset) {
+    let catalog = match preset {
+        Preset::Balanced => &lokalbot_ai::catalog::PRESETS[0],
+        Preset::Lightweight => &lokalbot_ai::catalog::PRESETS[1],
+    };
+    let (speech, _) = preset.models();
+    settings.summarizer_backend = SummarizerBackend::BuiltIn;
+    settings.transcription_model = speech.to_string();
+    settings.built_in_model_id = catalog.think.to_string();
+    settings.cotyping_built_in_model_id = catalog.autocomplete.to_string();
+}
+
+fn selected_preset(settings: &Settings) -> Option<Preset> {
+    Preset::ALL
+        .into_iter()
+        .find(|preset| preset.matches(settings))
+}
+
+fn preset_download_bytes(
+    preset: Preset,
+    settings: &Settings,
+    installed: &[String],
+    screen_text: Option<&(String, u64)>,
+    include_autocomplete: bool,
+) -> u64 {
+    let mut candidate = settings.clone();
+    apply_preset(&mut candidate, preset);
+    Plan::new(Inputs {
+        settings: &candidate,
+        installed,
+        downloads: &HashMap::new(),
+        screen_text: screen_text.cloned(),
+        include_autocomplete,
+        started: false,
+        ready_before: None,
+        available_bytes: None,
+    })
+    .remaining_bytes
+}
+
+fn preset_option_label(preset: Preset, bytes: u64) -> String {
+    let base = match preset {
+        Preset::Balanced => lokalbot_i18n::tr("Recommended"),
+        Preset::Lightweight => lokalbot_i18n::tr("Lightweight"),
+    };
+    if bytes > 0 {
+        format!("{base} (~{})", size_label(bytes))
+    } else {
+        base.to_string()
+    }
 }
 
 fn autocomplete_disclosure() -> &'static str {
@@ -1241,12 +1390,29 @@ mod tests {
             semantic_search_enabled: false,
             ..Settings::default()
         };
-        let plan = plan(&settings, &[], &HashMap::new(), false, false, None);
-        let think = plan.models.iter().find(|m| m.role == Role::Think).unwrap();
+        let qwen_plan = plan(&settings, &[], &HashMap::new(), false, false, None);
+        let think = qwen_plan
+            .models
+            .iter()
+            .find(|m| m.role == Role::Think)
+            .unwrap();
         assert_eq!(think.state, ModelState::Elsewhere);
-        assert!(!plan.models.iter().any(|m| m.role == Role::Search));
+        assert!(!qwen_plan.models.iter().any(|m| m.role == Role::Search));
+        let transcribe = qwen_plan
+            .models
+            .iter()
+            .find(|m| m.role == Role::Transcribe)
+            .unwrap();
+        assert!(transcribe.ids.contains(&RUNTIME_ID.to_string()));
+        assert!(!think.ids.contains(&RUNTIME_ID.to_string()));
+
+        let onnx_settings = Settings {
+            transcription_model: "parakeet-v3".into(),
+            ..settings
+        };
+        let onnx_plan = plan(&onnx_settings, &[], &HashMap::new(), false, false, None);
         assert!(
-            !plan
+            !onnx_plan
                 .models
                 .iter()
                 .any(|m| m.ids.contains(&RUNTIME_ID.to_string()))
@@ -1332,14 +1498,24 @@ mod tests {
         assert!(!meeting.contains(&autocomplete));
         assert!(!meeting.contains(&OCR_MODEL_ID.to_string()));
 
-        let remote = Settings {
+        let remote_qwen = Settings {
             summarizer_backend: SummarizerBackend::Ollama,
             semantic_search_enabled: false,
+            ..settings.clone()
+        };
+        let remote_qwen = setup_downloads(&remote_qwen, None, true);
+        assert!(remote_qwen.meeting.contains(&RUNTIME_ID.to_string()));
+        assert_eq!(remote_qwen.extra, std::slice::from_ref(&autocomplete));
+
+        let remote_onnx = Settings {
+            summarizer_backend: SummarizerBackend::Ollama,
+            semantic_search_enabled: false,
+            transcription_model: "parakeet-v3".into(),
             ..settings
         };
-        let remote = setup_downloads(&remote, None, true);
-        assert!(!remote.meeting.contains(&RUNTIME_ID.to_string()));
-        assert_eq!(remote.extra, [autocomplete, RUNTIME_ID.to_string()]);
+        let remote_onnx = setup_downloads(&remote_onnx, None, true);
+        assert!(!remote_onnx.meeting.contains(&RUNTIME_ID.to_string()));
+        assert_eq!(remote_onnx.extra, [autocomplete, RUNTIME_ID.to_string()]);
     }
 
     #[test]
@@ -1359,5 +1535,34 @@ mod tests {
         assert!(text.contains("the text just above the field"));
         assert!(text.contains("never saved"));
         assert!(text.contains("turn either off"));
+    }
+
+    #[test]
+    fn lightweight_preset_switches_models_and_shrinks_the_download() {
+        let mut settings = Settings::default();
+        assert_eq!(selected_preset(&settings), Some(Preset::Balanced));
+        let recommended_bytes =
+            preset_download_bytes(Preset::Balanced, &settings, &[], None, false);
+        let lightweight_bytes =
+            preset_download_bytes(Preset::Lightweight, &settings, &[], None, false);
+        assert!(lightweight_bytes < recommended_bytes);
+        assert!(
+            preset_option_label(Preset::Balanced, recommended_bytes).starts_with("Recommended (~")
+        );
+        assert!(
+            preset_option_label(Preset::Lightweight, lightweight_bytes)
+                .starts_with("Lightweight (~")
+        );
+
+        apply_preset(&mut settings, Preset::Lightweight);
+        assert_eq!(selected_preset(&settings), Some(Preset::Lightweight));
+        assert_eq!(
+            settings.built_in_model_id,
+            lokalbot_ai::catalog::PRESETS[1].think
+        );
+        assert_eq!(
+            settings.cotyping_built_in_model_id,
+            lokalbot_ai::catalog::PRESETS[1].autocomplete
+        );
     }
 }

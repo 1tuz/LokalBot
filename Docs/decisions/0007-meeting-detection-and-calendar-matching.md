@@ -83,6 +83,12 @@ A recording the user starts for the call the detector is tracking joins that ses
 
 Where: `LokalBot/AppState.swift` (`AppState.detectorSession(following:)`).
 
+### Windows and Linux stop the recording bound to that call, including one accepted from the notification
+
+The detector gives each call an ID. Automatic recording and accepting the detection notification store that ID on the recording. When that same call ends, only the recording carrying the ID stops, after the stop debounce, or at once when the browser shows the call is over. A recording started from the Record button is not bound, so the call's end leaves it running. The silence watch still ends any recording, bound or not, after 15 minutes with no one talking. A notification accepted after that call is no longer current does not start.
+
+Where: `LinuxWindows/crates/lokalbot-engine/src/detector.rs` (`handle_event`), `LinuxWindows/crates/lokalbot-engine/src/recording.rs` (`Recording::follows_call`).
+
 ## Calendar matching
 
 ### Calendar events are keyed per occurrence
@@ -207,31 +213,33 @@ Where: `LokalBot/Services/Recording/MeetingDetector.swift` (`MeetingDetector.not
 
 Code selects prior meetings by attendees and recurring title, their decisions, open commitments and related projects. The local Think model only rewrites that packet into a short brief, which is kept in memory and never saved.
 
-Where: `LokalBot/Services/Calendar/UpcomingMeetingPreparation.swift`, `LinuxWindows/crates/lokalbot-ai/src/upcoming.rs`.
+To keep one-on-ones and separate interview loops from mixing together, preparation strips the user's own identity (from settings, OS user name, calendar `isCurrentUser` entries, connected email addresses, and surnames paired with the user's first name across unrelated titles) and generic scheduling or interview terms before comparing titles. Meetings whose known non-self attendees are disjoint match only when they share a recent external organization domain (not a public mail host, the user's own domain, or an internal colleague domain seen with six or more people), so multi-round interviews at the same company still connect while different interviews stay isolated. When a one-on-one matches a large group call, even with an identical title, only summary lines, decisions, and commitments involving that attendee are carried over into brief context and project matching, and different full names sharing a first name never cross-match. Active projects match per individual related meeting (or the event title and external domain) by distinctive-term coverage rather than any single word across concatenated summaries, requiring corroboration when generic-term removal reduces a multiword project name to one term. Narrative non-decision lines (`"The speaker asks…"`, `"The speaker mentions…"`), exact or same-polarity near-duplicate items, deferred actions, and placeholder speaker owners (`"Speaker 1"`, `"Them 1"`) are filtered out before display or prompt assembly, and raw attendee email addresses never enter the brief prompt.
 
-### Live Radar sends nothing until the person presses Start Radar
+Where: `LokalBot/Services/Calendar/UpcomingMeetingPreparation.swift`, `LokalBot/Models/Today/TodayAgenda.swift`, `LinuxWindows/crates/lokalbot-ai/src/upcoming.rs`, `LinuxWindows/crates/lokalbot-app/src/pages/today/model.rs`.
 
-Live Radar sits beside the transcript and notes in the live meeting view, and nothing is sent until the person presses Start Radar for this meeting.
+### Live Radar stays out of the live view when off and sends nothing until Start Radar
 
-Where: `LokalBot/Views/LiveRadar/MeetingRadarPanel.swift` (`MeetingRadarPanel`).
+The live meeting view shows Live Transcript and Meeting Notes side by side when `liveRadarEnabled` is off so users who haven't enabled Live Radar don't lose the main pane to a setup placeholder. Once enabled (or when this meeting already has an active or populated radar), Live Radar sits beside the transcript and notes, and nothing is sent until the person presses Start Radar for that meeting. Meta Muse fast live text controls live in a collapsed disclosure group inside the Live Radar settings section rather than as a top-level Meetings section.
 
-### The floating Live Radar panel is left out of screen sharing by default
+Where: `LokalBot/Views/Meetings/LiveMeetingDetailView.swift` (`LiveMeetingDetailView`), `LokalBot/Views/LiveRadar/MeetingRadarPanel.swift` (`MeetingRadarPanel`), `LokalBot/Views/LiveRadar/LiveRadarSettingsSection.swift` (`LiveRadarSettingsSection`).
 
-The panel is a small always-on-top window, for checking Live Radar from the meeting app, that floats over other apps and full-screen calls and never takes focus from them. By default it is excluded from screen sharing and screen recordings. It opens when a recording starts (if Live Radar is on, with Start Radar in it) and when the radar starts.
+### The floating Live Radar panel is left out of screen sharing by default and spotlights only alerts and answers
 
-Where: `LokalBot/Views/LiveRadar/LiveRadarFloatingPanel.swift` (`LiveRadarPanelController`).
+The panel is a small always-on-top window, for checking Live Radar from the meeting app, that floats over other apps and full-screen calls and never takes focus from them. By default it is excluded from screen sharing and screen recordings. It opens when a recording starts (if Live Radar is on, with Start Radar in it) and when the radar starts. Only contradictions and answered questions take `spotlightID` automatically; routine commitments, decisions and unanswered questions stay in the calm list so the panel does not jump mid-call, and a row the person pinned stays pinned unless they unpin it or a contradiction arrives.
 
-### Radar items must quote one of the new lines
+Where: `LokalBot/Views/LiveRadar/LiveRadarFloatingPanel.swift` (`LiveRadarPanelController`, `LiveRadarPanelView`), `LokalBot/Services/MeetingRadar/MeetingRadar.swift` (`MeetingRadar.pass`).
 
-A pass sends the lines that arrived since the previous pass, a little of the conversation before them, what is already on the radar, and passages from earlier meetings that local search found for the new lines. Whatever comes back must quote one of the new lines, and a contradiction must also name a passage it was shown; anything else is dropped, never shown. The request and checks are pure, so the prompt, schema and grounding rules are tested without a model or network.
+### Radar items must quote one of the new lines, and earlier-meeting recall skips backchannels
 
-Where: `LokalBot/Services/MeetingRadar/MeetingRadarAnalyzer.swift` (`MeetingRadarAnalyzer`).
+A pass sends the lines that arrived since the previous pass, the latest 24 earlier lines plus up to 6 keyword-matched earlier lines from earlier in the same recording (so mid-meeting contradictions past 24 lines remain citable), what is already on the radar, and passages from earlier meetings that local search found for the new lines. Trivial turns with fewer than two content words skip earlier-meeting search, and short single turns carry the previous two lines for topic context. Whatever comes back must quote one of the new lines, and a contradiction must also name a passage it was shown; anything else is dropped, never shown. The request and checks are pure, so the prompt, schema and grounding rules are tested without a model or network.
 
-### Screen answers send only crop text, and the quote must be in it
+Where: `LokalBot/Services/MeetingRadar/MeetingRadarAnalyzer.swift` (`MeetingRadarAnalyzer`), `LokalBot/Services/MeetingRadar/MeetingRadar.swift` (`MeetingRadar.contextLines`, `MeetingRadar.evidenceQuery`).
 
-When Live Radar catches a question, local screen search finds earlier captures that mention it, Vision on this Mac crops each one to the rows that do, and the Think model reads only the crops' text with each crop's app, window title and time; no pixels leave the Mac. An answer counts only when its quote is in the crop's own text, so the model cannot invent one. The feature is off by default.
+### Live answers and screen answers share one lookup pipeline and respect the screen-memory consent gate
 
-Where: `LokalBot/Services/MeetingRadar/RadarScreenAnswers.swift` (`RadarScreenAnswers`), `LokalBotTests/Services/MeetingRadar/RadarScreenAnswersTests.swift` (`testRadarAnswersACaughtQuestionFromTheScreenAndSavesTheCrop`).
+When `liveAnswersEnabled` is on, each question runs a single `LiveAnswerSession` loop rather than racing a second `answerFromScreen` pass against the same Think model. `search_screen` is exposed to `LiveAnswerSession` only when `museScreenAnswersEnabled` is also on; when a grounded answer cites a screen capture, Vision on this Mac crops the capture around the quote for a thumbnail while pixels stay on the Mac. When `museScreenAnswersEnabled` is on and `liveAnswersEnabled` is off (or in the UI-test film where `sendsScreenCrops` is true), `answerFromScreen` runs the lightweight screen-only path. Verified contradictions and answered questions are indexed in `SearchIndex` under `.radar` and highlighted on the finished meeting page while raw live commitments, decisions and unanswered questions collapse into a disclosure group once post-meeting notes exist.
+
+Where: `LokalBot/Services/MeetingRadar/MeetingRadar.swift` (`MeetingRadar.answerQuestionAutomatically`, `MeetingRadar.attachScreenCrops`), `LokalBot/Services/MeetingRadar/AppLiveAnswers.swift` (`AppLiveAnswerEnvironment`), `LokalBot/Services/MeetingRadar/RadarScreenAnswers.swift` (`RadarScreenAnswers`), `LokalBot/Services/MeetingRadar/MeetingRadarModels.swift` (`MeetingRadarRecord.postMeetingPartition`, `MeetingRadarRecord.searchableFindings`), `LokalBot/Services/Search/SearchIndex.swift` (`SearchIndex`).
 
 ### Live-answer tools stay inside approved folders and never read hidden or secret files
 

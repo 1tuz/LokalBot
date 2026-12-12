@@ -468,6 +468,14 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
             .providesWordTimings)
         XCTAssertTrue(engine("https://openrouter.ai/api/v1", "google/gemini-3.5-transcribe").providesWordTimings)
         XCTAssertTrue(engine("https://openrouter.ai/api/v1", "openai/whisper-large-v3-turbo").providesWordTimings)
+        XCTAssertTrue(engine("https://openrouter.ai/api/v1", "cohere/transcribe-2").providesWordTimings)
+        XCTAssertTrue(engine("https://openrouter.ai/api/v1", "cohere/transcribe-2-20261207").providesWordTimings)
+        XCTAssertTrue(engine("https://openrouter.ai/api/v1", "cohere/transcribe-2-nano").providesWordTimings)
+        XCTAssertTrue(engine("https://openrouter.ai/api/v1", "cohere/transcribe-2-nano-20261207").providesWordTimings)
+        XCTAssertTrue(engine("https://api.cohere.com/v2", "cohere-transcribe-2.0").providesWordTimings)
+        XCTAssertTrue(engine("https://api.cohere.com/v2/audio/transcriptions", " Cohere-Transcribe-2.0-Nano ")
+            .providesWordTimings)
+        XCTAssertFalse(engine("https://api.cohere.com/v2", "cohere-transcribe-03-2026").providesWordTimings)
         XCTAssertFalse(engine("https://openrouter.ai/api/v1", "openai/whisper-large-v3").providesWordTimings,
                        "One of its providers stretches words across pauses")
         XCTAssertFalse(engine("https://openrouter.ai/api/v1", "openai/gpt-4o-mini-transcribe").providesWordTimings)
@@ -490,6 +498,30 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
         let text = String(decoding: body, as: UTF8.self)
         XCTAssertTrue(text.contains("name=\"response_format\"\r\n\r\nverbose_json\r\n"))
         XCTAssertTrue(text.contains("name=\"timestamp_granularities[]\"\r\n\r\nword\r\n"))
+    }
+
+    func testCohereAPIRequestSendsAutoLanguageAndOmitsPrompt() throws {
+        let cohereEndpoint = try XCTUnwrap(configuration("https://api.cohere.com/v2", model: "cohere-transcribe-2.0").endpoint)
+        XCTAssertEqual(cohereEndpoint.absoluteString, "https://api.cohere.com/v2/audio/transcriptions")
+
+        let autoRequest = RemoteTranscriptionEngine.makeRequest(
+            endpoint: cohereEndpoint, apiKey: "co-test", model: "cohere-transcribe-2.0", boundary: "B",
+            wav: OnnxTranscriptionEngine.wavData([0]), language: nil, prompt: "Orion", wordTimings: true)
+        let autoBody = try XCTUnwrap(autoRequest.httpBody)
+        XCTAssertEqual(formFieldNames(autoBody), [
+            "model", "response_format", "timestamp_granularities[]", "temperature", "language", "file",
+        ])
+        let autoText = String(decoding: autoBody, as: UTF8.self)
+        XCTAssertTrue(autoText.contains("name=\"language\"\r\n\r\nauto\r\n"))
+        XCTAssertFalse(autoText.contains("name=\"prompt\""))
+
+        let pinnedRequest = RemoteTranscriptionEngine.makeRequest(
+            endpoint: cohereEndpoint, apiKey: "co-test", model: "cohere-transcribe-2.0-nano", boundary: "B",
+            wav: OnnxTranscriptionEngine.wavData([0]), language: "de", prompt: "Orion", wordTimings: true)
+        let pinnedBody = try XCTUnwrap(pinnedRequest.httpBody)
+        let pinnedText = String(decoding: pinnedBody, as: UTF8.self)
+        XCTAssertTrue(pinnedText.contains("name=\"language\"\r\n\r\nde\r\n"))
+        XCTAssertFalse(pinnedText.contains("name=\"prompt\""))
     }
 
     func testVerboseJSONWordsAreReadRelativeToTheClip() throws {
@@ -733,8 +765,10 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
         let approved = RemoteTranscriptionConsent.State(
             serverSelected: true, approvedOrigins: ["https://api.openai.com"])
         XCTAssertNoThrow(try RemoteTranscriptionConsent.check(cloud, against: approved))
-        XCTAssertNoThrow(try RemoteTranscriptionConsent.check(cloud, against: nil),
-                         "without live settings the engine's own snapshot stands")
+        XCTAssertThrowsError(try RemoteTranscriptionConsent.check(cloud, against: nil),
+                             "missing live settings must fail closed for remote origins") {
+            XCTAssertEqual($0 as? RemoteTranscriptionError, .approvalRequired("https://api.openai.com"))
+        }
         XCTAssertThrowsError(try RemoteTranscriptionConsent.check(
             cloud, against: .init(serverSelected: true, approvedOrigins: ["https://api.groq.com"]))) {
             XCTAssertEqual($0 as? RemoteTranscriptionError, .approvalRequired("https://api.openai.com"))

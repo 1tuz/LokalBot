@@ -90,6 +90,16 @@ final class LlamaServerTests: XCTestCase {
         XCTAssertFalse(LlamaServer.servesModel(at: model, names: []))
     }
 
+    func testServingModelAcceptsCatalogModelIDReportedByUnifiedDaemon() {
+        let model = URL(fileURLWithPath: "/models/Qwen3.5-4B-LokalBot-v4-Q4_K_M.gguf")
+        let payload = Data("""
+        {"object":"list","data":[{"id":"qwen3.5-4b-lokalbot-v4","object":"model","n_ctx":32768}]}
+        """.utf8)
+        let names = LlamaServer.servedModelNames(from: payload)
+        XCTAssertTrue(LlamaServer.servesModel(at: model, names: names))
+        XCTAssertFalse(LlamaServer.servesModel(at: model, names: ["qwen3.5-4b"]))
+    }
+
     func testAuthenticationTokenIsStableAndHighEntropy() async {
         let port = 59_871
         let tokenFile = AppDirectories.localServerSupport
@@ -176,5 +186,68 @@ final class LlamaServerTests: XCTestCase {
                                      "changedContextPID": changedPID]
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(to: folder.appendingPathComponent("replay.json"), options: .atomic)
+    }
+
+    func testMainRuntimeConfigurationScalesDownForLowRAM() {
+        let gib: UInt64 = 1_073_741_824
+        let low = LlamaServer.mainRuntimeConfiguration(physicalMemoryBytes: 8 * gib)
+        let standard = LlamaServer.mainRuntimeConfiguration(physicalMemoryBytes: 16 * gib)
+        XCTAssertEqual(low.contextTokens, 16_384)
+        XCTAssertTrue(low.extraArgs.contains("512"))
+        XCTAssertTrue(low.extraArgs.contains("--cache-type-k"))
+        XCTAssertTrue(low.extraArgs.contains("--cache-type-v"))
+        XCTAssertTrue(low.extraArgs.contains("--flash-attn"))
+        XCTAssertLessThan(low.runtimeAllowanceBytes, standard.runtimeAllowanceBytes)
+        XCTAssertEqual(standard.contextTokens, MainLLMRuntimePolicy.contextTokens)
+    }
+
+    func testModelExtraArgumentsEnableSpeculationAndMoECacheSelectively() {
+        let gib: UInt64 = 1_073_741_824
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "qwen3.5-4b-lokalbot-v4",
+                physicalMemoryBytes: 16 * gib),
+            [])
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "qwen3.5-4b",
+                physicalMemoryBytes: 32 * gib),
+            [])
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "gemma4-12b",
+                physicalMemoryBytes: 24 * gib),
+            [])
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "qwen4-35b-a3b",
+                physicalMemoryBytes: 32 * gib),
+            ["--spec-type", "ngram-mod"])
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "qwen4-35b-a3b",
+                physicalMemoryBytes: 24 * gib),
+            ["--spec-type", "ngram-mod", "--cpu-moe", "--moe-cache-mib", "12800"])
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "qwen4-35b-a3b",
+                physicalMemoryBytes: 16 * gib),
+            ["--spec-type", "ngram-mod", "--cpu-moe", "--moe-cache-mib", "7168"])
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "inkling-2-mini",
+                physicalMemoryBytes: 32 * gib),
+            ["--spec-type", "ngram-mod"])
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelID: "inkling-2-mini",
+                physicalMemoryBytes: 16 * gib),
+            ["--spec-type", "ngram-mod", "--cpu-moe", "--moe-cache-mib", "7680"])
+        let qwen4URL = URL(fileURLWithPath: "/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
+        XCTAssertEqual(
+            MainLLMRuntimePolicy.modelExtraArguments(
+                forModelURL: qwen4URL,
+                physicalMemoryBytes: 24 * gib),
+            ["--spec-type", "ngram-mod", "--cpu-moe", "--moe-cache-mib", "12800"])
     }
 }

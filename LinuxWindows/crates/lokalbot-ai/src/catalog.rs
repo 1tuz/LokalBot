@@ -12,6 +12,13 @@ pub enum ModelKind {
     Projector,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelShard {
+    pub file: &'static str,
+    pub size_bytes: u64,
+    pub sha256: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelEntry {
     pub id: &'static str,
@@ -22,10 +29,12 @@ pub struct ModelEntry {
     pub quant: &'static str,
     pub size_bytes: u64,
     pub sha256: &'static str,
+    pub additional_shards: &'static [ModelShard],
     pub blurb: &'static str,
     pub kind: ModelKind,
     pub think: bool,
     pub autocomplete: bool,
+    pub legacy: bool,
     pub license: Option<&'static str>,
     pub request_overrides: &'static [(&'static str, f64)],
     pub no_reasoning_control: bool,
@@ -48,22 +57,45 @@ impl ModelEntry {
         self.size_bytes as f64 / 1e9
     }
 
+    pub fn primary_size_bytes(&self) -> u64 {
+        let extra: u64 = self.additional_shards.iter().map(|s| s.size_bytes).sum();
+        self.size_bytes.saturating_sub(extra)
+    }
+
     pub fn download_spec(&self, paths: &LibraryPaths) -> DownloadSpec {
         DownloadSpec {
             url: self.url(),
             sha256: self.sha256.to_string(),
-            size: self.size_bytes,
+            size: self.primary_size_bytes(),
             dest: model_path(paths, self),
         }
+    }
+
+    pub fn download_specs(&self, paths: &LibraryPaths) -> Vec<DownloadSpec> {
+        let mut specs = Vec::with_capacity(1 + self.additional_shards.len());
+        specs.push(self.download_spec(paths));
+        for shard in self.additional_shards {
+            specs.push(DownloadSpec {
+                url: format!(
+                    "https://huggingface.co/{}/resolve/{}/{}",
+                    self.repo, self.revision, shard.file
+                ),
+                sha256: shard.sha256.to_string(),
+                size: shard.size_bytes,
+                dest: paths.models_dir().join(shard.file),
+            });
+        }
+        specs
     }
 }
 
 pub const COMPACT_FALLBACK_ID: &str = "qwen3.5-0.8b";
 pub const PREVIOUS_DEFAULT_THINK_ID: &str = "qwen3.5-4b";
 pub const DEFAULT_THINK_ID: &str = "qwen3.5-4b-lokalbot-v4";
-pub const RECOMMENDED_SUMMARIZATION_ID: &str = "qwen3.6-35b-a3b";
+pub const RECOMMENDED_SUMMARIZATION_ID: &str = "qwen4-35b-a3b";
 pub const PREVIOUS_QUALITY_AUTOCOMPLETE_ID: &str = "gemma4-e2b-base-q6";
-pub const QUALITY_AUTOCOMPLETE_ID: &str = "gemma4-e2b-lokalbot-v4";
+pub const PREVIOUS_V4_QUALITY_AUTOCOMPLETE_ID: &str = "gemma4-e2b-lokalbot-v4";
+pub const QUALITY_AUTOCOMPLETE_ID: &str = "gemma4-e2b-lokalbot-v4-q5";
 pub const LIGHTWEIGHT_AUTOCOMPLETE_ID: &str = "lfm2.5-1.2b-instruct";
 pub const EMBEDDING_ID: &str = "embeddinggemma-2-q8";
 pub const EMBEDDING_MODEL_ID: &str = EMBEDDING_ID;
@@ -94,10 +126,12 @@ const fn text(
         quant,
         size_bytes,
         sha256,
+        additional_shards: &[],
         blurb,
         kind: ModelKind::Text,
         think,
         autocomplete,
+        legacy: false,
         license: None,
         request_overrides: &[],
         no_reasoning_control: false,
@@ -106,81 +140,7 @@ const fn text(
     }
 }
 
-static CATALOG: [ModelEntry; 18] = [
-    text(
-        COMPACT_FALLBACK_ID,
-        "Qwen3.5 0.8B",
-        "unsloth/Qwen3.5-0.8B-GGUF",
-        "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
-        "Qwen3.5-0.8B-Q4_K_M.gguf",
-        "Q4_K_M",
-        532_517_120,
-        "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
-        "Tiny downloadable fallback for short meetings and autocomplete.",
-        true,
-        true,
-    ),
-    ModelEntry {
-        license: Some("LFM Open License v1.0"),
-        ..text(
-            LIGHTWEIGHT_AUTOCOMPLETE_ID,
-            "LFM2.5 1.2B Instruct",
-            "unsloth/LFM2.5-1.2B-Instruct-GGUF",
-            "bf1ebe055f24ddd24f3622d933a63b42606773f3",
-            "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
-            "Q4_K_M",
-            730_895_584,
-            "856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a",
-            "Lightweight, English-first autocomplete alternative. Under 1 GB.",
-            true,
-            true,
-        )
-    },
-    ModelEntry {
-        license: Some("Apache 2.0"),
-        ..text(
-            QUALITY_AUTOCOMPLETE_ID,
-            "Gemma 4 E2B (LokalBot v4)",
-            "stevyhacker/Gemma-4-E2B-LokalBot-GGUF",
-            "e089648312aee558514a13dbbd4efb19a0b3eb25",
-            "Gemma-4-E2B-LokalBot-v4-i1-Q6_K.gguf",
-            "i1-Q6_K",
-            3_845_323_008,
-            "ea8c01dd28abaae0a6664eb9c1324f6bf6cd0ffef99dace496510f7cceb40581",
-            "Default autocomplete model fine-tuned for LokalBot completions and memory grounding. 16 GB+ RAM.",
-            false,
-            true,
-        )
-    },
-    ModelEntry {
-        license: Some("Apache 2.0"),
-        ..text(
-            PREVIOUS_QUALITY_AUTOCOMPLETE_ID,
-            "Gemma 4 E2B Base (Autocomplete)",
-            "mradermacher/gemma-4-E2B-i1-GGUF",
-            "a9bf638e53783fc93778f357cc5c672eab5393b1",
-            "gemma-4-E2B.i1-Q6_K.gguf",
-            "i1-Q6_K",
-            3_845_328_608,
-            "20f49b221691c71d955e1d5a840b6e26329db4a5e1626f702fa4226e80a9c629",
-            "Stock Gemma 4 E2B Base autocomplete baseline. 16 GB+ RAM.",
-            false,
-            true,
-        )
-    },
-    text(
-        "qwen3.5-2b",
-        "Qwen3.5 2B",
-        "unsloth/Qwen3.5-2B-GGUF",
-        "f6d5376be1edb4d416d56da11e5397a961aca8ae",
-        "Qwen3.5-2B-Q4_K_M.gguf",
-        "Q4_K_M",
-        1_280_835_840,
-        "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
-        "Lightweight multilingual autocomplete option. Any PC.",
-        true,
-        true,
-    ),
+static CATALOG: [ModelEntry; 20] = [
     ModelEntry {
         license: Some("Apache 2.0"),
         default_thinking_off: true,
@@ -199,19 +159,256 @@ static CATALOG: [ModelEntry; 18] = [
         )
     },
     text(
-        PREVIOUS_DEFAULT_THINK_ID,
-        "Qwen3.5 4B",
-        "unsloth/Qwen3.5-4B-GGUF",
-        "e87f176479d0855a907a41277aca2f8ee7a09523",
-        "Qwen3.5-4B-Q4_K_M.gguf",
+        COMPACT_FALLBACK_ID,
+        "Qwen3.5 0.8B",
+        "unsloth/Qwen3.5-0.8B-GGUF",
+        "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+        "Qwen3.5-0.8B-Q4_K_M.gguf",
         "Q4_K_M",
-        2_740_937_888,
-        "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
-        "Stock Qwen3.5 4B baseline for local summaries and long context. 16 GB RAM.",
+        532_517_120,
+        "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+        "Tiny downloadable fallback for short meetings and 8 GB PCs.",
         true,
+        false,
+    ),
+    text(
+        "gemma4-12b",
+        "Gemma 4 12B",
+        "unsloth/gemma-4-12B-it-GGUF",
+        "d997c805aafe035a8024f961c6e1afd6b30d79a5",
+        "gemma-4-12b-it-Q4_K_M.gguf",
+        "Q4_K_M",
+        7_121_860_000,
+        "43fec98c5102b1c446b4ddd0a9439f1db3a2e1f2e0b8cd143ce1ea619a9403d6",
+        "Multimodal-family summary option for screenshot and slide workflows.",
         true,
+        false,
     ),
     ModelEntry {
+        license: Some("Apache 2.0"),
+        request_overrides: &[("min_p", 0.0), ("top_k", 20.0)],
+        additional_shards: &[
+            ModelShard {
+                file: "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                size_bytes: 27_989_660_224,
+                sha256: "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+            },
+            ModelShard {
+                file: "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+                size_bytes: 4_897_230_240,
+                sha256: "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+            },
+        ],
+        ..text(
+            RECOMMENDED_SUMMARIZATION_ID,
+            "Qwen4 35B-A3B",
+            "ggml-org/Qwen4-35B-A3B-GGUF",
+            "06c1bf24df22f0045948928730f4ac8169a81f30",
+            "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+            "Q4_K_M",
+            32_897_838_496,
+            "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+            "High-performance local option; ~3B active, ~23 GB in VRAM (lazy PLE on disk). Needs a 24-32 GB GPU or 32 GB+ RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        license: Some("Apache 2.0"),
+        ..text(
+            "inkling-2-mini",
+            "Inkling 2 Mini",
+            "ggml-org/Inkling-2-Mini-GGUF",
+            "e8a2cecf0e78914f07cc27b9be711a9b2c7561d9",
+            "Inkling-2-Mini-IQ4_NL.gguf",
+            "IQ4_NL",
+            17_627_940_768,
+            "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+            "Strong local reasoning notes, Serbian included; thinks by default, so slower. Needs a 24 GB GPU.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        license: Some("Apache 2.0"),
+        ..text(
+            QUALITY_AUTOCOMPLETE_ID,
+            "Gemma 4 E2B (LokalBot v4)",
+            "stevyhacker/Gemma-4-E2B-LokalBot-GGUF",
+            "58300b1a9d5545fe8225e73e6dc72db3cb5090c4",
+            "Gemma-4-E2B-LokalBot-v4-i1-Q5_K_M-pleQ4K.gguf",
+            "i1-Q5_K_M",
+            3_021_725_952,
+            "fac8a71506ef985292edb5c1ef190ea07288a6cca2aba0428b07d0f5feefbdf4",
+            "Default autocomplete model fine-tuned for LokalBot completions and memory grounding. 16 GB+ RAM.",
+            false,
+            true,
+        )
+    },
+    ModelEntry {
+        license: Some("LFM Open License v1.0"),
+        ..text(
+            LIGHTWEIGHT_AUTOCOMPLETE_ID,
+            "LFM2.5 1.2B Instruct",
+            "unsloth/LFM2.5-1.2B-Instruct-GGUF",
+            "bf1ebe055f24ddd24f3622d933a63b42606773f3",
+            "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+            "Q4_K_M",
+            730_895_584,
+            "856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a",
+            "Lightweight, English-first autocomplete alternative. Under 1 GB.",
+            false,
+            true,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        ..text(
+            PREVIOUS_DEFAULT_THINK_ID,
+            "Qwen3.5 4B",
+            "unsloth/Qwen3.5-4B-GGUF",
+            "e87f176479d0855a907a41277aca2f8ee7a09523",
+            "Qwen3.5-4B-Q4_K_M.gguf",
+            "Q4_K_M",
+            2_740_937_888,
+            "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+            "Stock Qwen3.5 4B baseline for local summaries and long context. 16 GB RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        ..text(
+            "qwen3.6-35b-a3b",
+            "Qwen3.6 35B-A3B",
+            "unsloth/Qwen3.6-35B-A3B-GGUF",
+            "a483e9e6cbd595906af30beda3187c2663a1118c",
+            "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+            "UD-IQ4_XS",
+            17_730_509_792,
+            "649d7508507b84638732c4f52c24c8b15843c6dca2f3ff793ae07c14a67ebbb3",
+            "Previous 35B MoE option (~3B active), superseded by Qwen4 35B-A3B. 32 GB+ RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        ..text(
+            "qwen3.6-27b",
+            "Qwen3.6 27B",
+            "unsloth/Qwen3.6-27B-GGUF",
+            "82d411acf4a06cfb8d9b073a5211bf410bfc29bf",
+            "Qwen3.6-27B-Q4_K_M.gguf",
+            "Q4_K_M",
+            16_817_244_384,
+            "5ed60d0af4650a854b1755bd392f9aef4872643dc25a254bc68043fa638392a0",
+            "Legacy dense summary option. Best on 32 GB+ RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        ..text(
+            "qwen3.5-2b",
+            "Qwen3.5 2B",
+            "unsloth/Qwen3.5-2B-GGUF",
+            "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+            "Qwen3.5-2B-Q4_K_M.gguf",
+            "Q4_K_M",
+            1_280_835_840,
+            "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+            "Lightweight multilingual option. Any PC.",
+            true,
+            true,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        license: Some("Apache 2.0"),
+        ..text(
+            PREVIOUS_V4_QUALITY_AUTOCOMPLETE_ID,
+            "Gemma 4 E2B (LokalBot v4, Q6)",
+            "stevyhacker/Gemma-4-E2B-LokalBot-GGUF",
+            "e089648312aee558514a13dbbd4efb19a0b3eb25",
+            "Gemma-4-E2B-LokalBot-v4-i1-Q6_K.gguf",
+            "i1-Q6_K",
+            3_845_323_008,
+            "ea8c01dd28abaae0a6664eb9c1324f6bf6cd0ffef99dace496510f7cceb40581",
+            "Higher-bit Q6_K variant of Gemma 4 E2B (LokalBot v4). 16 GB+ RAM.",
+            false,
+            true,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        license: Some("Apache 2.0"),
+        ..text(
+            PREVIOUS_QUALITY_AUTOCOMPLETE_ID,
+            "Gemma 4 E2B Base (Autocomplete)",
+            "mradermacher/gemma-4-E2B-i1-GGUF",
+            "a9bf638e53783fc93778f357cc5c672eab5393b1",
+            "gemma-4-E2B.i1-Q6_K.gguf",
+            "i1-Q6_K",
+            3_845_328_608,
+            "20f49b221691c71d955e1d5a840b6e26329db4a5e1626f702fa4226e80a9c629",
+            "Stock Gemma 4 E2B Base autocomplete baseline. 16 GB+ RAM.",
+            false,
+            true,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        ..text(
+            "gemma4-e4b-q5-xl",
+            "Gemma 4 E4B (Q5 XL)",
+            "unsloth/gemma-4-E4B-it-GGUF",
+            "0720adb23527c2cd5ea01d1db067cd960327fdac",
+            "gemma-4-E4B-it-UD-Q5_K_XL.gguf",
+            "UD-Q5_K_XL",
+            6_656_152_736,
+            "5fb55145c335edd0c2e0cdd7505ed1557cd346787449479be65094c6f5b016c6",
+            "Higher-capacity autocomplete option (Q5 XL quant). 16 GB+ RAM.",
+            false,
+            true,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        ..text(
+            "lfm2.5-8b-a1b",
+            "LFM2.5 8B (MoE)",
+            "LiquidAI/LFM2.5-8B-A1B-GGUF",
+            "dfd5fdcad7a1c0d31473fb4ca443b8befbacddf0",
+            "LFM2.5-8B-A1B-Q4_K_M.gguf",
+            "Q4_K_M",
+            5_155_564_768,
+            "4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0",
+            "Fast meeting summaries; ~1B active. 16 GB RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        ..text(
+            "gemma4-e4b",
+            "Gemma 4 E4B (Legacy)",
+            "unsloth/gemma-4-E4B-it-GGUF",
+            "0720adb23527c2cd5ea01d1db067cd960327fdac",
+            "gemma-4-E4B-it-Q4_K_M.gguf",
+            "Q4_K_M",
+            4_977_169_568,
+            "519b9793ed6ce0ff530f1b7c96e848e08e49e7af4d57bb97f76215963a54146d",
+            "Legacy edge-optimized option. 16 GB RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        legacy: true,
         request_overrides: &[
             ("temperature", 0.1),
             ("top_k", 50.0),
@@ -231,20 +428,24 @@ static CATALOG: [ModelEntry; 18] = [
             false,
         )
     },
-    text(
-        "granite-4.1-3b",
-        "Granite 4.1 3B (Experimental)",
-        "ibm-granite/granite-4.1-3b-GGUF",
-        "ab4701481089b58a082ef63cc1cee738887293ff",
-        "granite-4.1-3b-Q4_K_M.gguf",
-        "Q4_K_M",
-        2_099_501_664,
-        "662b0626cd58f443baea23559b469df6576a81d349649c59413b36a9fb32eb29",
-        "Experimental 3B Think model for summaries, extraction, and JSON. 16 GB RAM.",
-        true,
-        false,
-    ),
     ModelEntry {
+        legacy: true,
+        ..text(
+            "granite-4.1-3b",
+            "Granite 4.1 3B (Experimental)",
+            "ibm-granite/granite-4.1-3b-GGUF",
+            "ab4701481089b58a082ef63cc1cee738887293ff",
+            "granite-4.1-3b-Q4_K_M.gguf",
+            "Q4_K_M",
+            2_099_501_664,
+            "662b0626cd58f443baea23559b469df6576a81d349649c59413b36a9fb32eb29",
+            "Experimental 3B Think model for summaries, extraction, and JSON. 16 GB RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        legacy: true,
         request_overrides: &[("temperature", 0.05)],
         no_reasoning_control: true,
         ..text(
@@ -261,100 +462,6 @@ static CATALOG: [ModelEntry; 18] = [
             false,
         )
     },
-    text(
-        "gemma4-e4b",
-        "Gemma 4 E4B (Legacy)",
-        "unsloth/gemma-4-E4B-it-GGUF",
-        "0720adb23527c2cd5ea01d1db067cd960327fdac",
-        "gemma-4-E4B-it-Q4_K_M.gguf",
-        "Q4_K_M",
-        4_977_169_568,
-        "519b9793ed6ce0ff530f1b7c96e848e08e49e7af4d57bb97f76215963a54146d",
-        "Legacy edge-optimized option. 16 GB RAM.",
-        true,
-        false,
-    ),
-    text(
-        "gemma4-e4b-q5-xl",
-        "Gemma 4 · E4B",
-        "unsloth/gemma-4-E4B-it-GGUF",
-        "0720adb23527c2cd5ea01d1db067cd960327fdac",
-        "gemma-4-E4B-it-UD-Q5_K_XL.gguf",
-        "UD-Q5_K_XL",
-        6_656_152_736,
-        "5fb55145c335edd0c2e0cdd7505ed1557cd346787449479be65094c6f5b016c6",
-        "Higher-capacity autocomplete option (Q5 XL quant). 16 GB+ RAM.",
-        true,
-        true,
-    ),
-    text(
-        "lfm2.5-8b-a1b",
-        "LFM2.5 8B (MoE)",
-        "LiquidAI/LFM2.5-8B-A1B-GGUF",
-        "dfd5fdcad7a1c0d31473fb4ca443b8befbacddf0",
-        "LFM2.5-8B-A1B-Q4_K_M.gguf",
-        "Q4_K_M",
-        5_155_564_768,
-        "4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0",
-        "Fast meeting summaries; ~1B active. 16 GB RAM.",
-        true,
-        true,
-    ),
-    text(
-        RECOMMENDED_SUMMARIZATION_ID,
-        "Qwen 3.6 · 35B-A3B",
-        "unsloth/Qwen3.6-35B-A3B-GGUF",
-        "a483e9e6cbd595906af30beda3187c2663a1118c",
-        "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
-        "UD-IQ4_XS",
-        17_730_509_792,
-        "649d7508507b84638732c4f52c24c8b15843c6dca2f3ff793ae07c14a67ebbb3",
-        "Higher-quality long-meeting option; ~3B active. 32 GB+ RAM.",
-        true,
-        false,
-    ),
-    text(
-        "qwen3.6-27b",
-        "Qwen3.6 27B",
-        "unsloth/Qwen3.6-27B-GGUF",
-        "82d411acf4a06cfb8d9b073a5211bf410bfc29bf",
-        "Qwen3.6-27B-Q4_K_M.gguf",
-        "Q4_K_M",
-        16_817_244_384,
-        "5ed60d0af4650a854b1755bd392f9aef4872643dc25a254bc68043fa638392a0",
-        "Maximum-quality dense summaries. Best on 32 GB+ RAM.",
-        true,
-        false,
-    ),
-    ModelEntry {
-        license: Some("Apache 2.0"),
-        ..text(
-            "inkling-2-mini",
-            "Inkling 2 Mini",
-            "ggml-org/Inkling-2-Mini-GGUF",
-            "e8a2cecf0e78914f07cc27b9be711a9b2c7561d9",
-            "Inkling-2-Mini-IQ4_NL.gguf",
-            "IQ4_NL",
-            17_627_940_768,
-            "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
-            "Best local notes in our tests, Serbian included; thinks by default, so slower. Needs a 24 GB GPU.",
-            true,
-            false,
-        )
-    },
-    text(
-        "gemma4-12b",
-        "Gemma 4 12B",
-        "unsloth/gemma-4-12B-it-GGUF",
-        "d997c805aafe035a8024f961c6e1afd6b30d79a5",
-        "gemma-4-12b-it-Q4_K_M.gguf",
-        "Q4_K_M",
-        7_121_860_000,
-        "43fec98c5102b1c446b4ddd0a9439f1db3a2e1f2e0b8cd143ce1ea619a9403d6",
-        "Multimodal-family summary option for screenshot and slide workflows.",
-        true,
-        false,
-    ),
     ModelEntry {
         kind: ModelKind::Embedding,
         ..text(
@@ -465,10 +572,12 @@ fn custom_entry(stored: StoredEntry) -> Option<ModelEntry> {
         quant: "",
         size_bytes,
         sha256: leaked(&sha256),
+        additional_shards: &[],
         blurb: leaked(&stored.blurb),
         kind: ModelKind::Text,
         think: true,
         autocomplete: true,
+        legacy: false,
         license: None,
         request_overrides: &[],
         no_reasoning_control: false,
@@ -562,7 +671,20 @@ pub fn embedding_entry() -> &'static ModelEntry {
 }
 
 pub fn think_entries() -> impl Iterator<Item = &'static ModelEntry> {
-    all_entries().filter(|e| e.kind == ModelKind::Text && e.think)
+    all_entries()
+        .filter(|e| e.kind == ModelKind::Text && (e.custom_url.is_some() || (e.think && !e.legacy)))
+}
+
+pub fn visible_think_entries<'a>(
+    keeping: Option<&'a str>,
+    installed: &'a [String],
+) -> impl Iterator<Item = &'static ModelEntry> + 'a {
+    all_entries().filter(move |e| {
+        e.kind == ModelKind::Text
+            && (keeping == Some(e.id)
+                || e.custom_url.is_some()
+                || (e.think && (!e.legacy || installed.iter().any(|id| id == e.id))))
+    })
 }
 
 pub fn autocomplete_entries(keeping: Option<&str>) -> impl Iterator<Item = &'static ModelEntry> {
@@ -571,7 +693,21 @@ pub fn autocomplete_entries(keeping: Option<&str>) -> impl Iterator<Item = &'sta
         e.kind == ModelKind::Text
             && (keeping.as_deref() == Some(e.id)
                 || e.custom_url.is_some()
-                || (e.autocomplete && e.size_gb() < KEYSTROKE_SCALE_MAX_GB))
+                || (e.autocomplete && !e.legacy && e.size_gb() < KEYSTROKE_SCALE_MAX_GB))
+    })
+}
+
+pub fn visible_autocomplete_entries<'a>(
+    keeping: Option<&'a str>,
+    installed: &'a [String],
+) -> impl Iterator<Item = &'static ModelEntry> + 'a {
+    all_entries().filter(move |e| {
+        e.kind == ModelKind::Text
+            && (keeping == Some(e.id)
+                || e.custom_url.is_some()
+                || (e.autocomplete
+                    && e.size_gb() < KEYSTROKE_SCALE_MAX_GB
+                    && (!e.legacy || installed.iter().any(|id| id == e.id))))
     })
 }
 
@@ -579,43 +715,63 @@ pub fn download_spec(paths: &LibraryPaths, entry: &ModelEntry) -> DownloadSpec {
     entry.download_spec(paths)
 }
 
+pub fn download_specs(paths: &LibraryPaths, entry: &ModelEntry) -> Vec<DownloadSpec> {
+    entry.download_specs(paths)
+}
+
+pub fn download_model(
+    paths: &LibraryPaths,
+    entry: &ModelEntry,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> anyhow::Result<()> {
+    let specs = entry.download_specs(paths);
+    download::download_all(&specs, cancel, progress)
+}
+
 pub fn model_path(paths: &LibraryPaths, entry: &ModelEntry) -> PathBuf {
     paths.models_dir().join(entry.file)
 }
 
 pub fn is_downloaded(paths: &LibraryPaths, entry: &ModelEntry) -> bool {
-    let path = model_path(paths, entry);
-    if !has_size_and_magic(&path, entry.size_bytes) {
-        return false;
-    }
-    match download::read_sidecar(&path) {
-        Some(digest) => digest.eq_ignore_ascii_case(entry.sha256),
-        None => true,
-    }
+    entry.download_specs(paths).iter().all(|spec| {
+        if !has_size_and_magic(&spec.dest, spec.size) {
+            return false;
+        }
+        match download::read_sidecar(&spec.dest) {
+            Some(digest) => digest.eq_ignore_ascii_case(&spec.sha256),
+            None => true,
+        }
+    })
 }
 
 pub fn verify_downloaded(paths: &LibraryPaths, entry: &ModelEntry) -> anyhow::Result<bool> {
-    let path = model_path(paths, entry);
-    if !has_size_and_magic(&path, entry.size_bytes) {
-        return Ok(false);
+    for spec in entry.download_specs(paths) {
+        if !has_size_and_magic(&spec.dest, spec.size) {
+            return Ok(false);
+        }
+        if let Some(digest) = download::read_sidecar(&spec.dest) {
+            if !digest.eq_ignore_ascii_case(&spec.sha256) {
+                return Ok(false);
+            }
+            continue;
+        }
+        let digest = download::sha256_file(&spec.dest, None)?;
+        if !digest.eq_ignore_ascii_case(&spec.sha256) {
+            return Ok(false);
+        }
+        download::write_sidecar(&spec.dest, &digest)?;
     }
-    if let Some(digest) = download::read_sidecar(&path) {
-        return Ok(digest.eq_ignore_ascii_case(entry.sha256));
-    }
-    let digest = download::sha256_file(&path, None)?;
-    if !digest.eq_ignore_ascii_case(entry.sha256) {
-        return Ok(false);
-    }
-    download::write_sidecar(&path, &digest)?;
     Ok(true)
 }
 
 pub fn delete_model(paths: &LibraryPaths, entry: &ModelEntry) -> std::io::Result<()> {
-    let path = model_path(paths, entry);
-    for file in [path.clone(), download::sidecar_path(&path)] {
-        match std::fs::remove_file(&file) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
-            _ => {}
+    for spec in entry.download_specs(paths) {
+        for file in [spec.dest.clone(), download::sidecar_path(&spec.dest)] {
+            match std::fs::remove_file(&file) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -636,11 +792,19 @@ pub fn looks_like_gguf(path: &Path) -> bool {
         && &magic == b"GGUF"
 }
 
+pub const DEFAULT_TRANSCRIBE_ID: &str = "qwen3-asr-1.7b-lokalbot-v3";
+pub const LIGHTWEIGHT_TRANSCRIBE_ID: &str = "qwen3-asr-0.6b-lokalbot-v1";
+pub const PREVIOUS_ACCURACY_TRANSCRIBE_ID: &str = "qwen3-asr-1.7b";
+pub const PREVIOUS_COMPACT_TRANSCRIBE_ID: &str = "qwen3-asr-0.6b";
+const DEFAULT_TRANSCRIBE_BYTES: u64 = 2_520_744_416;
+const LIGHTWEIGHT_TRANSCRIBE_BYTES: u64 = 1_019_141_824;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    pub transcribe: &'static str,
     pub think: &'static str,
     pub autocomplete: &'static str,
 }
@@ -650,6 +814,7 @@ pub const PRESETS: [Preset; 2] = [
         id: "balanced",
         name: "Balanced local",
         description: "Balanced local models for everyday work.",
+        transcribe: DEFAULT_TRANSCRIBE_ID,
         think: DEFAULT_THINK_ID,
         autocomplete: QUALITY_AUTOCOMPLETE_ID,
     },
@@ -657,6 +822,7 @@ pub const PRESETS: [Preset; 2] = [
         id: "lightweight",
         name: "Lightweight local",
         description: "Smaller downloads and a lighter memory footprint.",
+        transcribe: LIGHTWEIGHT_TRANSCRIBE_ID,
         think: COMPACT_FALLBACK_ID,
         autocomplete: LIGHTWEIGHT_AUTOCOMPLETE_ID,
     },
@@ -676,6 +842,7 @@ impl Preset {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultModelUpgradeRole {
+    Transcribe,
     Think,
     Autocomplete,
 }
@@ -697,6 +864,13 @@ pub struct DefaultModelUpgradeOffer {
 impl DefaultModelUpgradeOffer {
     pub fn total_download_bytes(&self) -> u64 {
         self.items.iter().map(|item| item.download_bytes).sum()
+    }
+
+    pub fn transcribe_target(&self) -> Option<&'static str> {
+        self.items
+            .iter()
+            .find(|item| item.role == DefaultModelUpgradeRole::Transcribe)
+            .map(|item| item.target_id)
     }
 
     pub fn think_target(&self) -> Option<&'static str> {
@@ -735,6 +909,37 @@ impl DefaultModelUpgradeOffer {
 
         let dismissed = Self::dismissed_tokens(&settings.dismissed_default_model_upgrade_key);
         let mut items = Vec::new();
+
+        let transcribe_upgrade = match settings.transcription_model.as_str() {
+            PREVIOUS_ACCURACY_TRANSCRIBE_ID => Some((
+                DEFAULT_TRANSCRIBE_ID,
+                "Qwen3-ASR 1.7B (LokalBot v3)",
+                DEFAULT_TRANSCRIBE_BYTES,
+            )),
+            PREVIOUS_COMPACT_TRANSCRIBE_ID => Some((
+                LIGHTWEIGHT_TRANSCRIBE_ID,
+                "Qwen3-ASR 0.6B (LokalBot v1)",
+                LIGHTWEIGHT_TRANSCRIBE_BYTES,
+            )),
+            _ => None,
+        };
+        if let Some((target_id, target_name, size_bytes)) = transcribe_upgrade {
+            let token = format!("transcribe:{target_id}");
+            if !dismissed.contains(&token) {
+                let download_bytes = if installed.iter().any(|id| id == target_id) {
+                    0
+                } else {
+                    size_bytes
+                };
+                items.push(DefaultModelUpgradeItem {
+                    role: DefaultModelUpgradeRole::Transcribe,
+                    token,
+                    target_id,
+                    target_name,
+                    download_bytes,
+                });
+            }
+        }
 
         if settings.summarizer_backend == SummarizerBackend::BuiltIn
             && settings.built_in_model_id == PREVIOUS_DEFAULT_THINK_ID
@@ -889,6 +1094,7 @@ mod tests {
 
     #[test]
     fn pins_are_well_formed() {
+        let mut files = std::collections::HashSet::new();
         for e in catalog() {
             assert_eq!(e.revision.len(), 40, "{}", e.id);
             assert!(
@@ -899,6 +1105,17 @@ mod tests {
             assert_eq!(e.sha256.len(), 64, "{}", e.id);
             assert!(e.url().starts_with("https://huggingface.co/"));
             assert!(e.file.ends_with(".gguf"));
+            assert!(files.insert(e.file), "duplicate file {}", e.file);
+            assert!(e.primary_size_bytes() > 0, "{}", e.id);
+            let mut sum = e.primary_size_bytes();
+            for shard in e.additional_shards {
+                assert_eq!(shard.sha256.len(), 64, "{}/{}", e.id, shard.file);
+                assert!(shard.file.ends_with(".gguf"), "{}/{}", e.id, shard.file);
+                assert!(shard.size_bytes > 0, "{}/{}", e.id, shard.file);
+                assert!(files.insert(shard.file), "duplicate shard {}", shard.file);
+                sum += shard.size_bytes;
+            }
+            assert_eq!(sum, e.size_bytes, "{}", e.id);
         }
         let ids: std::collections::HashSet<_> = catalog().iter().map(|e| e.id).collect();
         assert_eq!(ids.len(), catalog().len());
@@ -910,6 +1127,12 @@ mod tests {
         assert_eq!(entry(DEFAULT_THINK_ID).unwrap().size_bytes, 2_741_241_952);
         assert_eq!(
             entry(QUALITY_AUTOCOMPLETE_ID).unwrap().size_bytes,
+            3_021_725_952
+        );
+        assert_eq!(
+            entry(PREVIOUS_V4_QUALITY_AUTOCOMPLETE_ID)
+                .unwrap()
+                .size_bytes,
             3_845_323_008
         );
         assert_eq!(
@@ -922,16 +1145,36 @@ mod tests {
         }
         assert!(!think_entries().any(|e| {
             e.id == QUALITY_AUTOCOMPLETE_ID
+                || e.id == PREVIOUS_V4_QUALITY_AUTOCOMPLETE_ID
                 || e.id == PREVIOUS_QUALITY_AUTOCOMPLETE_ID
                 || e.id == EMBEDDING_ID
         }));
+        let think: Vec<_> = think_entries().map(|e| e.id).collect();
+        assert_eq!(
+            think,
+            vec![
+                "qwen3.5-4b-lokalbot-v4",
+                "qwen3.5-0.8b",
+                "gemma4-12b",
+                "qwen4-35b-a3b",
+                "inkling-2-mini",
+            ]
+        );
         let autocomplete: Vec<_> = autocomplete_entries(None).map(|e| e.id).collect();
-        assert!(autocomplete.contains(&QUALITY_AUTOCOMPLETE_ID));
-        assert!(autocomplete.contains(&"gemma4-e2b-base-q6"));
-        assert!(autocomplete.contains(&"gemma4-e4b-q5-xl"));
+        assert_eq!(
+            autocomplete,
+            vec!["gemma4-e2b-lokalbot-v4-q5", "lfm2.5-1.2b-instruct"]
+        );
         for excluded in [
             DEFAULT_THINK_ID,
+            "qwen3.5-0.8b",
+            "qwen3.5-4b",
+            "qwen3.5-2b",
+            "lfm2.5-8b-a1b",
             "gemma4-e4b",
+            "gemma4-e4b-q5-xl",
+            "gemma4-e2b-lokalbot-v4",
+            "gemma4-e2b-base-q6",
             "granite-4.1-3b",
             "lfm2.5-2.6b",
             "ministral-3-3b-instruct-2512",
@@ -940,6 +1183,77 @@ mod tests {
             assert!(!autocomplete.contains(&excluded), "{excluded}");
         }
         assert!(autocomplete_entries(Some("gemma4-12b")).any(|e| e.id == "gemma4-12b"));
+        let installed = vec![
+            "qwen3.6-35b-a3b".to_string(),
+            "gemma4-e4b-q5-xl".to_string(),
+            "qwen3.5-4b".to_string(),
+            "qwen3.5-2b".to_string(),
+        ];
+        let visible_think: Vec<_> = visible_think_entries(Some("qwen3.6-27b"), &installed)
+            .map(|e| e.id)
+            .collect();
+        assert!(visible_think.contains(&"qwen3.6-35b-a3b"));
+        assert!(visible_think.contains(&"qwen3.6-27b"));
+        assert!(visible_think.contains(&"qwen3.5-4b"));
+        assert!(visible_think.contains(&"qwen3.5-2b"));
+        assert!(!visible_think.contains(&"gemma4-e4b-q5-xl"));
+        assert!(!visible_think.contains(&"lfm2.5-8b-a1b"));
+
+        let visible_auto: Vec<_> =
+            visible_autocomplete_entries(Some("gemma4-e2b-base-q6"), &installed)
+                .map(|e| e.id)
+                .collect();
+        assert!(visible_auto.contains(&"gemma4-e2b-base-q6"));
+        assert!(visible_auto.contains(&"gemma4-e4b-q5-xl"));
+        assert!(visible_auto.contains(&"qwen3.5-2b"));
+        assert!(!visible_auto.contains(&"qwen3.6-35b-a3b"));
+        assert!(!visible_auto.contains(&"qwen3.5-4b"));
+    }
+
+    #[test]
+    fn qwen4_is_pinned_multi_shard_and_verified_across_all_shards() {
+        assert_eq!(RECOMMENDED_SUMMARIZATION_ID, "qwen4-35b-a3b");
+        let qwen4 = entry(RECOMMENDED_SUMMARIZATION_ID).unwrap();
+        assert_eq!(qwen4.display_name, "Qwen4 35B-A3B");
+        assert_eq!(qwen4.size_bytes, 32_897_838_496);
+        assert_eq!(qwen4.primary_size_bytes(), 10_948_032);
+        assert_eq!(qwen4.additional_shards.len(), 2);
+        assert_eq!(qwen4.license, Some("Apache 2.0"));
+        assert_eq!(qwen4.request_overrides, &[("min_p", 0.0), ("top_k", 20.0)]);
+        assert!(!qwen4.legacy);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LibraryPaths::new(dir.path());
+        assert_eq!(download_specs(&paths, qwen4).len(), 3);
+
+        static SHARDS: [ModelShard; 1] = [ModelShard {
+            file: "Split-00002-of-00002.gguf",
+            size_bytes: 10,
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        }];
+        let split = ModelEntry {
+            id: "split-test",
+            file: "Split-00001-of-00002.gguf",
+            size_bytes: 18,
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            additional_shards: &SHARDS,
+            ..entry(COMPACT_FALLBACK_ID).unwrap().clone()
+        };
+        let specs = download_specs(&paths, &split);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].size, 8);
+        assert_eq!(specs[1].size, 10);
+        std::fs::create_dir_all(specs[0].dest.parent().unwrap()).unwrap();
+        std::fs::write(&specs[0].dest, b"GGUFxxxx").unwrap();
+        assert!(!is_downloaded(&paths, &split));
+        std::fs::write(&specs[1].dest, b"GGUFxxxxxx").unwrap();
+        assert!(is_downloaded(&paths, &split));
+        download::write_sidecar(&specs[1].dest, &"0".repeat(64)).unwrap();
+        assert!(!is_downloaded(&paths, &split));
+        assert!(!verify_downloaded(&paths, &split).unwrap());
+        delete_model(&paths, &split).unwrap();
+        assert!(!specs[0].dest.exists());
+        assert!(!specs[1].dest.exists());
     }
 
     #[test]
@@ -982,7 +1296,7 @@ mod tests {
         assert_eq!(settings.built_in_model_id, DEFAULT_THINK_ID);
         assert_eq!(DEFAULT_THINK_ID, "qwen3.5-4b-lokalbot-v4");
         assert_eq!(settings.cotyping_built_in_model_id, QUALITY_AUTOCOMPLETE_ID);
-        assert_eq!(QUALITY_AUTOCOMPLETE_ID, "gemma4-e2b-lokalbot-v4");
+        assert_eq!(QUALITY_AUTOCOMPLETE_ID, "gemma4-e2b-lokalbot-v4-q5");
         assert_eq!(PRESETS[0].think, settings.built_in_model_id);
         assert_eq!(PRESETS[0].autocomplete, settings.cotyping_built_in_model_id);
     }
@@ -1060,6 +1374,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(DefaultModelUpgradeOffer::current(&custom, &[]), None);
+
+        let stock_06b = lokalbot_core::Settings {
+            transcription_model: PREVIOUS_COMPACT_TRANSCRIBE_ID.into(),
+            ..Default::default()
+        };
+        let offer_06b = DefaultModelUpgradeOffer::current(&stock_06b, &[]).unwrap();
+        assert_eq!(
+            offer_06b.transcribe_target(),
+            Some(LIGHTWEIGHT_TRANSCRIBE_ID)
+        );
+        assert_eq!(
+            offer_06b.total_download_bytes(),
+            LIGHTWEIGHT_TRANSCRIBE_BYTES
+        );
+
+        let stock_17b = lokalbot_core::Settings {
+            transcription_model: PREVIOUS_ACCURACY_TRANSCRIBE_ID.into(),
+            ..Default::default()
+        };
+        let offer_17b = DefaultModelUpgradeOffer::current(&stock_17b, &[]).unwrap();
+        assert_eq!(offer_17b.transcribe_target(), Some(DEFAULT_TRANSCRIBE_ID));
+        assert_eq!(offer_17b.total_download_bytes(), DEFAULT_TRANSCRIBE_BYTES);
+        let already =
+            DefaultModelUpgradeOffer::current(&stock_17b, &[DEFAULT_TRANSCRIBE_ID.to_string()])
+                .unwrap();
+        assert_eq!(already.total_download_bytes(), 0);
     }
 
     #[test]

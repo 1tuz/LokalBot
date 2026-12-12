@@ -629,6 +629,7 @@ impl Inner {
             let folder = library.meeting_dir(&meeting);
             let options = lokalbot_ai::notes::NotesOptions {
                 checkpoint_dir: Some(folder.clone()),
+                metrics_dir: Some(folder.clone()),
                 retrying_stopped_parts: job.user_initiated,
                 cancel: None,
                 screen_titles: if settings.meeting_notes_use_screen_titles && !meeting.is_imported()
@@ -1048,6 +1049,7 @@ mod tests {
         let settings = lokalbot_core::Settings {
             auto_transcribe: false,
             auto_summarize: false,
+            transcription_model: "parakeet-v3".into(),
             ..Default::default()
         };
         let stages = Stages::default();

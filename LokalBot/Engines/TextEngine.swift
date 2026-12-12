@@ -7,6 +7,8 @@ protocol TextEngine {
     var minimumStructuredOutputTokens: Int { get }
     var handlesTransientRetries: Bool { get }
     var structuredOutputEnumLimit: Int? { get }
+    var maxConcurrentRequests: Int { get }
+    var supportsVision: Bool { get }
     func tokenCount(_ text: String) async throws -> Int?
     func generate(system: String, prompt: String, context: [String]) async throws -> String
     func generate(system: String, prompt: String, context: [String],
@@ -29,18 +31,37 @@ protocol TextEngine {
     func reasoningAllowance(for options: TextGenerationOptions?) -> Int
 }
 
+struct ImageAttachment: Equatable, Sendable {
+    var data: Data
+    var mimeType: String
+    var label: String?
+
+    init(data: Data, mimeType: String = "image/jpeg", label: String? = nil) {
+        self.data = data
+        self.mimeType = mimeType
+        self.label = label
+    }
+
+    var dataURI: String {
+        "data:\(mimeType);base64,\(data.base64EncodedString())"
+    }
+}
+
 struct TextGenerationOptions: Equatable, Sendable {
     var maxTokens: Int?
     var reasoning: TaskReasoning
     var temperature: Double?
     var keepsTruncatedReply: Bool
+    var images: [ImageAttachment]
 
     init(maxTokens: Int? = nil, reasoning: TaskReasoning = .modelDefault,
-         temperature: Double? = nil, keepsTruncatedReply: Bool = false) {
+         temperature: Double? = nil, keepsTruncatedReply: Bool = false,
+         images: [ImageAttachment] = []) {
         self.maxTokens = maxTokens
         self.reasoning = reasoning
         self.temperature = temperature
         self.keepsTruncatedReply = keepsTruncatedReply
+        self.images = images
     }
 }
 
@@ -305,6 +326,8 @@ extension TextEngine {
     var minimumStructuredOutputTokens: Int { 512 }
     var handlesTransientRetries: Bool { false }
     var structuredOutputEnumLimit: Int? { nil }
+    var maxConcurrentRequests: Int { 1 }
+    var supportsVision: Bool { false }
     func tokenCount(_ text: String) async throws -> Int? { nil }
     func reasoningAllowance(for options: TextGenerationOptions?) -> Int { 0 }
     func generate(system: String, prompt: String, context: [String],
@@ -342,10 +365,12 @@ struct OllamaEngine: TextEngine {
     var model: String
     var reasoningLevel: ThinkReasoningLevel = .automatic
     var reasoningSupport: ReasoningSupport?
+    var visionSupported: Bool?
 
     var displayName: String { "Ollama — \(model)" }
     var checkpointIdentity: String { "\(displayName)|\(baseURL.scheme ?? "")|\(baseURL.host ?? "")|\(baseURL.port ?? 0)|\(baseURL.path)" }
     var accountsForGenerationRequests: Bool { true }
+    var supportsVision: Bool { visionSupported ?? Self.knownSupportsVision(model) }
 
     func generate(system: String, prompt: String, context: [String]) async throws -> String {
         try await chat(system: system, prompt: prompt, context: context, schema: nil, options: nil)
@@ -449,12 +474,23 @@ struct OllamaEngine: TextEngine {
                          schema: [String: Any]?, options: TextGenerationOptions?,
                          requestLevel: ThinkReasoningLevel? = nil,
                          reasoningAllowance: Int = 0) -> [String: Any] {
+        let images = options?.images ?? []
+        let labels = images.compactMap { image -> String? in
+            guard let label = image.label?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !label.isEmpty else { return nil }
+            return label
+        }
+        let content = labels.isEmpty ? user : (labels + [user]).joined(separator: "\n\n")
+        var userMessage: [String: Any] = ["role": "user", "content": content]
+        if !images.isEmpty {
+            userMessage["images"] = images.map { $0.data.base64EncodedString() }
+        }
         var body: [String: Any] = [
             "model": model,
             "stream": false,
             "messages": [
                 ["role": "system", "content": system],
-                ["role": "user", "content": user],
+                userMessage,
             ],
         ]
         if let schema { body["format"] = schema }
@@ -476,6 +512,66 @@ struct OllamaEngine: TextEngine {
         return body
     }
 
+    static func knownSupportsVision(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        let markers = [
+            "qwen3.5", "qwen3.6", "qwen2.5vl", "qwen2-vl", "qwen-vl",
+            "gemma4", "gemma-4", "gemma3", "gemma-3",
+            "llava", "bakllava", "minicpm-v", "pixtral", "moondream",
+            "llama3.2-vision", "llama4", "vision", "vl",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    private final class CapabilitiesCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let ttl: TimeInterval = 600
+        private var entries: [String: (fetchedAt: TimeInterval, capabilities: [String])] = [:]
+
+        func get(key: String, now: TimeInterval) -> [String]? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key], now - entry.fetchedAt < ttl else { return nil }
+            return entry.capabilities
+        }
+
+        func set(_ capabilities: [String], for key: String, now: TimeInterval) {
+            lock.lock()
+            entries[key] = (now, capabilities)
+            lock.unlock()
+        }
+    }
+
+    private static let capabilitiesCache = CapabilitiesCache()
+
+    static func isEmbeddingModel(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        let markers = [
+            "embed", "minilm", "bge-", "bge:", "e5-", "gte-", "nomic-embed", "mxbai-embed",
+            "snowflake-arctic-embed", "paraphrase-multilingual",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    static func modelCapabilities(baseURL: URL, model: String) async -> [String]? {
+        let key = "\(baseURL.absoluteString)|\(model)"
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = capabilitiesCache.get(key: key, now: now) {
+            return cached
+        }
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/show"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 3
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["model": model])
+        guard let (data, response) = try? await llmSession.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let capabilities = json["capabilities"] as? [String] else { return nil }
+        capabilitiesCache.set(capabilities, for: key, now: ProcessInfo.processInfo.systemUptime)
+        return capabilities
+    }
+
     static func listModels(baseURL: URL) async -> [String] {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/tags"))
         request.timeoutInterval = 3
@@ -486,16 +582,13 @@ struct OllamaEngine: TextEngine {
     }
 
     static func reasoningSupport(baseURL: URL, model: String) async -> ReasoningSupport? {
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/show"))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 3
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["model": model])
-        guard let (data, response) = try? await llmSession.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let capabilities = json["capabilities"] as? [String] else { return nil }
+        guard let capabilities = await modelCapabilities(baseURL: baseURL, model: model) else { return nil }
         return reasoningSupport(model: model, capabilities: capabilities)
+    }
+
+    static func visionSupport(baseURL: URL, model: String) async -> Bool? {
+        guard let capabilities = await modelCapabilities(baseURL: baseURL, model: model) else { return nil }
+        return capabilities.contains("vision")
     }
 
     static func reasoningSupport(model: String, capabilities: [String]) -> ReasoningSupport {
@@ -515,10 +608,18 @@ struct OpenAICompatibleEngine: TextEngine {
     var reasoningLevel: ThinkReasoningLevel = .automatic
     var reasoningSupport: ReasoningSupport?
     var displayNameOverride: String?
+    var visionSupported: Bool?
 
     var displayName: String { displayNameOverride ?? "OpenAI-compatible — \(model)" }
     var checkpointIdentity: String { "\(displayName)|\(baseURL.scheme ?? "")|\(baseURL.host ?? "")|\(baseURL.port ?? 0)|\(baseURL.path)|\(chatDialect)" }
     var accountsForGenerationRequests: Bool { true }
+    var supportsVision: Bool {
+        if let visionSupported { return visionSupported }
+        switch chatDialect {
+        case .llamaServer: return false
+        case .openAI, .openRouter, .generic: return true
+        }
+    }
     var minimumStructuredOutputTokens: Int {
         reasoningCompatibility(options: .init(reasoning: .off)) == .effort ? 2_048 : 512
     }
@@ -529,6 +630,9 @@ struct OpenAICompatibleEngine: TextEngine {
         case .openRouter: 500
         case .generic: InferenceEndpointPolicy.isLoopback(baseURL) ? nil : 500
         }
+    }
+    var maxConcurrentRequests: Int {
+        chatDialect == .llamaServer ? MainLLMRuntimePolicy.maxConcurrentRequests : 1
     }
 
     func tokenCount(_ text: String) async throws -> Int? {
@@ -664,21 +768,56 @@ struct OpenAICompatibleEngine: TextEngine {
             await onPartial(result)
             return result
         }
+        guard !model.isEmpty else { throw TextEngineError.noModel }
+        let initialReasoning = reasoningCompatibility(options: options)
         var request = try makeChatRequest(system: system, prompt: prompt, context: context,
-                                          schema: nil, options: options)
+                                          schema: nil, options: options,
+                                          openRouterReasoning: initialReasoning)
         var body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any] ?? [:]
         body["stream"] = true
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (bytes, response) = try await llmSession.bytes(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            if let http = response as? HTTPURLResponse, [400, 404, 405, 422, 501].contains(http.statusCode) {
+            var errorBody = Data()
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count >= 65_536 { break }
+            }
+            let httpResponse = response as? HTTPURLResponse
+            let error = TextEngineError.fromHTTPResponse(httpResponse, data: errorBody)
+            if let httpResponse, [405, 501].contains(httpResponse.statusCode) {
                 let result = try await generate(system: system, prompt: prompt, context: context, options: options)
                 await onPartial(result)
                 return result
             }
-            var body = Data()
-            for try await byte in bytes where body.count < 65_536 { body.append(byte) }
-            throw TextEngineError.fromHTTPResponse(response as? HTTPURLResponse, data: body)
+            let level = requestLevel(for: options)
+            if level == nil, Self.shouldFallbackToReasoningEffort(
+                dialect: chatDialect,
+                error: error,
+                usedFallback: initialReasoning == .effort,
+                requestsReasoningOff: options.reasoning == .off) {
+                lokalbotLog("openrouter reasoning fallback dialect=effort model=\(model)")
+                let result = try await chat(
+                    system: system, prompt: prompt, context: context,
+                    schema: nil, options: options, openRouterReasoning: .effort,
+                    reasoningFallback: false)
+                await onPartial(result)
+                return result
+            }
+            if Self.shouldRetryRejectedReasoningLevel(
+                dialect: chatDialect,
+                requestLevel: level,
+                error: error,
+                usedFallback: false) {
+                lokalbotLog("reasoning level fallback dialect=\(chatDialect) level=\(level?.rawValue ?? "") model=\(model)")
+                let result = try await chat(
+                    system: system, prompt: prompt, context: context,
+                    schema: nil, options: options, openRouterReasoning: initialReasoning,
+                    reasoningFallback: true)
+                await onPartial(result)
+                return result
+            }
+            throw error
         }
         var content = "", nonStreaming = ""
         var terminal = false
@@ -801,11 +940,26 @@ struct OpenAICompatibleEngine: TextEngine {
         }
 
         let user = (context + [prompt]).joined(separator: "\n\n")
+        let images = options?.images ?? []
+        let userContent: Any
+        if images.isEmpty {
+            userContent = user
+        } else {
+            var parts: [[String: Any]] = []
+            for image in images {
+                if let label = image.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                    parts.append(["type": "text", "text": label])
+                }
+                parts.append(["type": "image_url", "image_url": ["url": image.dataURI]])
+            }
+            parts.append(["type": "text", "text": user])
+            userContent = parts
+        }
         var body: [String: Any] = [
             "model": model,
             "messages": [
                 ["role": "system", "content": system],
-                ["role": "user", "content": user],
+                ["role": "user", "content": userContent],
             ],
         ]
         if let schema {

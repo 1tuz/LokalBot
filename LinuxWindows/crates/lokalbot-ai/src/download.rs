@@ -56,6 +56,51 @@ pub fn download(
     download_with(spec, cancel, progress, &Options::default())
 }
 
+pub fn download_all(
+    specs: &[DownloadSpec],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    let Some(first) = specs.first() else {
+        return Ok(());
+    };
+    if specs.len() == 1 {
+        return download(first, cancel, progress);
+    }
+    if let Some(dir) = first.dest.parent() {
+        fs::create_dir_all(dir)?;
+        if let Some(available) = free_space(dir) {
+            let needed: u64 = specs
+                .iter()
+                .filter(|spec| !installed(&spec.dest, spec.size, &spec.sha256))
+                .map(|spec| {
+                    let part = with_suffix(&spec.dest, ".part");
+                    let stashed = stashed_bytes(&part, spec.size);
+                    spec.size.saturating_sub(stashed)
+                })
+                .sum();
+            if available < needed {
+                bail!(
+                    "Not enough free disk space: {} needed, {} available.",
+                    gigabytes(needed),
+                    gigabytes(available)
+                );
+            }
+        }
+    }
+    let total: u64 = specs.iter().map(|spec| spec.size).sum();
+    let mut completed = 0u64;
+    for spec in specs {
+        let base = completed;
+        download(spec, cancel, &mut |done, _| {
+            progress(base.saturating_add(done).min(total), total);
+        })?;
+        completed = completed.saturating_add(spec.size);
+    }
+    progress(total, total);
+    Ok(())
+}
+
 pub fn download_allowing_loopback_http(
     spec: &DownloadSpec,
     cancel: &AtomicBool,
@@ -178,15 +223,58 @@ fn download_from(
             file_name(&spec.dest)
         );
     }
-    let _ = fs::remove_file(sidecar_path(&spec.dest));
-    fs::rename(&part, &spec.dest).with_context(|| format!("installing {}", spec.dest.display()))?;
-    write_sidecar(&spec.dest, &digest)?;
+    promote_download(&part, &spec.dest, &digest, cancel)?;
     let _ = fs::remove_file(&manifest);
     progress(spec.size, spec.size);
     Ok(())
 }
 
-fn stashed_bytes(part: &Path, size: u64) -> u64 {
+fn promote_download(part: &Path, dest: &Path, digest: &str, cancel: &AtomicBool) -> Result<()> {
+    crate::error::check_cancelled(cancel)?;
+    let sidecar = sidecar_path(dest);
+    let previous_sidecar = fs::read(&sidecar).ok();
+    let _ = fs::remove_file(&sidecar);
+    if let Err(err) = rename_retrying(part, dest, cancel) {
+        if let Some(bytes) = previous_sidecar {
+            let _ = lokalbot_core::library::write_atomic(&sidecar, &bytes);
+        }
+        return Err(err).with_context(|| format!("installing {}", dest.display()));
+    }
+    write_sidecar(dest, digest)
+}
+
+fn rename_retrying(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut delay = Duration::from_millis(50);
+    loop {
+        crate::error::check_cancelled(cancel)?;
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if is_transient_rename_error(&err)
+                    && started.elapsed() < Duration::from_secs(10) =>
+            {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2).min(Duration::from_millis(500));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn is_transient_rename_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+pub(crate) fn stashed_bytes(part: &Path, size: u64) -> u64 {
     let Ok(metadata) = fs::metadata(part) else {
         return 0;
     };
@@ -223,7 +311,7 @@ fn is_pinned_hugging_face(url: &str) -> bool {
         .is_some_and(|rev| rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-fn installed(dest: &Path, size: u64, sha256: &str) -> bool {
+pub(crate) fn installed(dest: &Path, size: u64, sha256: &str) -> bool {
     fs::metadata(dest).is_ok_and(|m| m.len() == size)
         && read_sidecar(dest).is_some_and(|digest| digest.eq_ignore_ascii_case(sha256))
 }
@@ -677,7 +765,7 @@ pub fn write_sidecar(path: &Path, digest: &str) -> Result<()> {
     .with_context(|| format!("recording the digest of {}", path.display()))
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|n| n.to_os_string())
@@ -697,7 +785,7 @@ fn is_gguf_name(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
-fn gigabytes(bytes: u64) -> String {
+pub(crate) fn gigabytes(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
@@ -1326,5 +1414,32 @@ mod tests {
             safe_relative(Path::new("./a/b")),
             Some(PathBuf::from("a/b"))
         );
+    }
+
+    #[test]
+    fn failed_or_cancelled_promotion_preserves_existing_file_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.gguf");
+        let part = with_suffix(&dest, ".part");
+        let old_bytes = payload(64);
+        let old_sha = hex::encode(Sha256::digest(&old_bytes));
+        fs::write(&dest, &old_bytes).unwrap();
+        write_sidecar(&dest, &old_sha).unwrap();
+        assert!(installed(&dest, old_bytes.len() as u64, &old_sha));
+
+        let new_bytes = payload(96);
+        let new_sha = hex::encode(Sha256::digest(&new_bytes));
+        fs::write(&part, &new_bytes).unwrap();
+
+        let err = promote_download(&part, &dest, &new_sha, &AtomicBool::new(true)).unwrap_err();
+        assert!(crate::error::is_cancelled(&err), "{err:#}");
+        assert!(installed(&dest, old_bytes.len() as u64, &old_sha));
+        assert_eq!(fs::read(&dest).unwrap(), old_bytes);
+
+        fs::remove_file(&part).unwrap();
+        let err = promote_download(&part, &dest, &new_sha, &AtomicBool::new(false)).unwrap_err();
+        assert!(!crate::error::is_cancelled(&err), "{err:#}");
+        assert!(installed(&dest, old_bytes.len() as u64, &old_sha));
+        assert_eq!(fs::read(&dest).unwrap(), old_bytes);
     }
 }

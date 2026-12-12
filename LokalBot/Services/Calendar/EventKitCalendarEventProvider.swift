@@ -16,10 +16,17 @@ final class EventKitCalendarEventProvider: ObservableObject, CalendarEventProvid
         candidates: [CalendarMeetingCandidate]
     )?
     private var aheadCache: (days: Int, fetchedAt: Date, candidates: [CalendarMeetingCandidate])?
+    var includeAgenda: () -> Bool = { true }
 
     init(store: EKEventStore = EKEventStore()) {
         self.store = store
         authorizationStatus = Self.map(EKEventStore.authorizationStatus(for: .event))
+    }
+
+    func invalidateCaches() {
+        detectionCache = nil
+        dayCache = nil
+        aheadCache = nil
     }
 
     func requestAccess(_ completion: @escaping (Bool) -> Void) {
@@ -113,12 +120,13 @@ final class EventKitCalendarEventProvider: ObservableObject, CalendarEventProvid
             withStart: start,
             end: end,
             calendars: nil)
+        let includeAgenda = includeAgenda()
         return store.events(matching: predicate)
-            .compactMap(Self.candidate(from:))
+            .compactMap { Self.candidate(from: $0, includeAgenda: includeAgenda) }
             .sorted { $0.startDate < $1.startDate }
     }
 
-    static func candidate(from event: EKEvent) -> CalendarMeetingCandidate? {
+    static func candidate(from event: EKEvent, includeAgenda: Bool = true) -> CalendarMeetingCandidate? {
         let meetingURL = ConferenceURLDetector.firstMeetingURL(in: event.url?.absoluteString)
             ?? ConferenceURLDetector.firstMeetingURL(in: event.location)
             ?? ConferenceURLDetector.firstMeetingURL(in: event.notes)
@@ -136,6 +144,7 @@ final class EventKitCalendarEventProvider: ObservableObject, CalendarEventProvid
               let title = event.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty
         else { return nil }
         let participants = participantIdentities(from: event)
+        let currentUser = selfIdentities(from: event)
         return CalendarMeetingCandidate(
             provider: "eventkit",
             externalID: occurrenceID(event, start: start),
@@ -146,7 +155,8 @@ final class EventKitCalendarEventProvider: ObservableObject, CalendarEventProvid
             sourceCalendarTitle: event.calendar?.title,
             participantNames: participants.compactMap(\.name),
             participantIdentities: participants,
-            agenda: CalendarAgenda.sanitize(event.notes))
+            selfIdentities: currentUser,
+            agenda: includeAgenda ? CalendarAgenda.sanitize(event.notes) : nil)
     }
 
     private static func occurrenceID(_ event: EKEvent, start: Date) -> String {
@@ -169,6 +179,20 @@ final class EventKitCalendarEventProvider: ObservableObject, CalendarEventProvid
                 emailAddress: CalendarParticipantIdentity.emailAddress(
                     from: participant.url))
         } ?? []
+        return CalendarParticipantIdentity.normalized(identities)
+    }
+
+    private static func selfIdentities(from event: EKEvent) -> [CalendarParticipantIdentity] {
+        var participants = event.attendees?.filter(\.isCurrentUser) ?? []
+        if let organizer = event.organizer, organizer.isCurrentUser {
+            participants.append(organizer)
+        }
+        let identities: [CalendarParticipantIdentity] = participants.compactMap { participant in
+            CalendarParticipantIdentity(
+                name: participant.name,
+                emailAddress: CalendarParticipantIdentity.emailAddress(
+                    from: participant.url))
+        }
         return CalendarParticipantIdentity.normalized(identities)
     }
 

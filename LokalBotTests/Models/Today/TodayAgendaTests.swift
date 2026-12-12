@@ -111,13 +111,14 @@ final class TodayAgendaTests: XCTestCase {
         XCTAssertEqual(TodayAgenda.rows(ahead, now: now).first, .now(now))
     }
 
-    func testNextMeetingAppearsWithinTheHourOnly() {
-        XCTAssertEqual(TodayAgenda.nextMeetingWindow, 3_600)
-        let inAnHour = event("edge", start: now.addingTimeInterval(TodayAgenda.nextMeetingWindow))
-        let justOver = event("over", start: now.addingTimeInterval(TodayAgenda.nextMeetingWindow + 60))
+    func testNextMeetingShowsHoursAheadAndAWindowStillLimitsIt() {
+        let inAnHour = event("edge", start: now.addingTimeInterval(3_600))
+        let later = event("later", start: now.addingTimeInterval(5 * 3_600))
 
-        XCTAssertEqual(TodayAgenda.nextMeeting(in: [justOver, inAnHour], now: now)?.externalID, "edge")
-        XCTAssertNil(TodayAgenda.nextMeeting(in: [justOver], now: now))
+        XCTAssertEqual(TodayAgenda.nextMeeting(in: [later, inAnHour], now: now)?.externalID, "edge")
+        XCTAssertEqual(TodayAgenda.nextMeeting(in: [later], now: now)?.externalID, "later")
+        XCTAssertEqual(TodayAgenda.nextMeeting(in: [later], now: now, window: 3_600 * 6)?.externalID, "later")
+        XCTAssertNil(TodayAgenda.nextMeeting(in: [later], now: now, window: 3_600))
         XCTAssertNil(TodayAgenda.nextMeeting(in: [], now: now))
     }
 
@@ -134,6 +135,31 @@ final class TodayAgendaTests: XCTestCase {
         XCTAssertEqual(
             TodayAgenda.recordedEventIDs(in: [recording("A", start: at(9), eventID: "underway"),
                                               recording("B", start: at(9))]), ["underway"])
+    }
+
+    func testPreparableEventsIncludeAllActiveAndUpcomingUnrecordedMeetings() {
+        let ended = event("ended", start: now.addingTimeInterval(-7_200), minutes: 30)
+        let recorded = event("recorded", start: now.addingTimeInterval(-600), minutes: 60)
+        let underWay = event("underway", start: now.addingTimeInterval(-600), minutes: 60)
+        let next = event("next", start: now.addingTimeInterval(1_800), minutes: 30)
+        let duplicateNext = event("next", start: now.addingTimeInterval(1_800), minutes: 30)
+        let evening = event("evening", start: now.addingTimeInterval(14_400), minutes: 60)
+
+        let preparable = TodayAgenda.preparableEvents(
+            in: [ended, recorded, underWay, next, duplicateNext, evening],
+            recordedEventIDs: ["recorded"],
+            now: now)
+
+        XCTAssertEqual(preparable.map(\.externalID), ["underway", "next", "evening"])
+
+        let entries = TodayAgenda.entries(
+            recordings: [recording("Standup", start: at(9))],
+            events: [next],
+            liveMeetingID: nil,
+            now: now,
+            calendar: calendar)
+        XCTAssertNil(entries.first?.event)
+        XCTAssertEqual(entries.last?.event?.externalID, "next")
     }
 
     func testEventStatusFollowsTheClock() {
@@ -289,5 +315,34 @@ final class TodayAgendaTests: XCTestCase {
         XCTAssertFalse(TodayPreparation.showsBrief(generatedByModel: false, rowCount: 3),
                        "The template brief only restates the rows")
         XCTAssertTrue(TodayPreparation.showsBrief(generatedByModel: false, rowCount: 0))
+    }
+
+    func testPreparationHidesPlaceholderOwnersSurfacesDueAndUsesSummaryRecap() {
+        let prior = recording("Atlas review", start: at(11, dayOffset: -4))
+        let placeholderCommitment = UpcomingMeetingReference(
+            kind: .commitment, text: "Share the two-page brief", meeting: prior, index: 0,
+            owner: "Them 1", due: "Tuesday")
+        let withPlaceholder = UpcomingMeetingEvidence(
+            event: event("review", start: at(11)),
+            relatedMeetings: [.init(meeting: prior, summary: "", participantMatches: 1, relevanceScore: 1)],
+            decisions: [], commitments: [placeholderCommitment], projects: [])
+
+        let commitmentRows = TodayPreparation.primaryRows(withPlaceholder)
+        XCTAssertEqual(commitmentRows.first?.source, "Atlas review")
+        XCTAssertEqual(commitmentRows.first?.due, "Tuesday")
+
+        let recapOnly = UpcomingMeetingEvidence(
+            event: event("review", start: at(11)),
+            relatedMeetings: [.init(
+                meeting: prior,
+                summary: "## TL;DR\n- Agreed to keep the staged launch for Tuesday [03:12].",
+                participantMatches: 1, relevanceScore: 1)],
+            decisions: [], commitments: [], projects: [])
+
+        let recapRows = TodayPreparation.primaryRows(recapOnly)
+        XCTAssertEqual(recapRows.map(\.kind), [.recentMeeting])
+        XCTAssertEqual(recapRows.first?.text, "Agreed to keep the staged launch for Tuesday.")
+        XCTAssertEqual(recapRows.first?.source, "Atlas review")
+        XCTAssertTrue(recapOnly.fallbackBrief.contains("Agreed to keep the staged launch for Tuesday"))
     }
 }

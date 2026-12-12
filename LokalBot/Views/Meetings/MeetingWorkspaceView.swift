@@ -513,6 +513,10 @@ private struct MeetingWorkspaceDetail: View {
         let hasRecap = summary?.isEmpty == false || projection != nil
         return [
             .init(title: "Copy recap for Slack / Email", enabled: hasRecap, action: copyRecap),
+            .init(title: MeetingRecapExporter.attributionToggleLabel,
+                  identifier: "toolbar.recapAttribution",
+                  selected: app.settings.includeRecapAttribution,
+                  action: { app.settings.includeRecapAttribution.toggle() }),
             .init(title: "Export as HTML…", action: exportHTML),
             .separator,
             .init(title: "Copy as Markdown", action: { MeetingMarkdownActions.copy(meeting) }),
@@ -613,7 +617,8 @@ private struct MeetingWorkspaceDetail: View {
         if meeting.isSample {
             SampleMeetingBanner(meeting: meeting,
                                 hasTranscript: transcript?.segments.isEmpty == false,
-                                hasNotes: summary?.isEmpty == false)
+                                hasNotes: summary?.isEmpty == false,
+                                isPrecomputed: transcript?.engine == SampleMeeting.precomputedEngine)
         }
         let hasOutsideAudio = meeting.additionalSavedAudioDuration > 0.1
         if captureNeedsAttention || hasOutsideAudio {
@@ -796,6 +801,7 @@ private struct MeetingWorkspaceDetail: View {
             }
         }
         if let radar, !radar.items.isEmpty {
+            let partition = radar.postMeetingPartition(hasSummary: hasSummaryContent)
             SectionPanel(
                 title: Text("Live Radar"),
                 systemImage: "dot.radiowaves.left.and.right",
@@ -803,13 +809,29 @@ private struct MeetingWorkspaceDetail: View {
             ) {
                 EmptyView()
             } content: {
-                RadarItemList(items: radar.items,
-                              followThrough: { app.followThrough($0, in: meeting) },
-                              openSource: { revealEvidence(at: $0.time) },
-                              folder: meeting.folderURL(in: app.storage),
-                              scrolls: false)
-                    .padding(.horizontal, SectionPanelMetric.inset)
-                    .padding(.vertical, 14)
+                VStack(alignment: .leading, spacing: 12) {
+                    if !partition.highlights.isEmpty {
+                        RadarItemList(items: partition.highlights,
+                                      followThrough: { app.followThrough($0, in: meeting) },
+                                      openSource: { revealEvidence(at: $0.time) },
+                                      folder: meeting.folderURL(in: app.storage),
+                                      scrolls: false)
+                    }
+                    if !partition.rawCatches.isEmpty {
+                        DisclosureGroup("All live catches (\(partition.rawCatches.count))") {
+                            RadarItemList(items: partition.rawCatches,
+                                          followThrough: { app.followThrough($0, in: meeting) },
+                                          openSource: { revealEvidence(at: $0.time) },
+                                          folder: meeting.folderURL(in: app.storage),
+                                          scrolls: false)
+                                .padding(.top, 8)
+                        }
+                        .font(.scaled(.callout))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, SectionPanelMetric.inset)
+                .padding(.vertical, 14)
             } footer: {
                 Group {
                     if radar.cost > 0 {
@@ -1390,7 +1412,8 @@ private struct MeetingWorkspaceDetail: View {
         let text = MeetingRecapExporter.slackOrEmailRecap(
             meeting: meeting,
             summary: summary,
-            projection: projection)
+            projection: projection,
+            includeAttribution: app.settings.includeRecapAttribution)
         MeetingMarkdownActions.copyText(text)
     }
 

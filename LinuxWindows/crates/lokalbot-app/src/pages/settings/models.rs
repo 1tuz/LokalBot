@@ -2,7 +2,7 @@ use crate::i18n::h_flex;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, IntoElement as _,
@@ -22,8 +22,6 @@ use crate::theme::{LbThemeExt as _, ty};
 use crate::ui::{self, Ico, settings_row};
 
 type ModelChoice = (SharedString, bool, ModelPatch, String);
-
-const DEFAULT_SPEECH_MODEL: &str = lokalbot_speech::models::DEFAULT_TRANSCRIPTION_MODEL;
 
 pub const RUNTIME_ID: &str = "llama-runtime";
 
@@ -52,6 +50,9 @@ pub fn speech_needs(settings: &Settings) -> Vec<String> {
     let mut ids = Vec::new();
     if !lokalbot_speech::models::is_remote(&settings.transcription_model) {
         ids.push(settings.transcription_model.clone());
+        if lokalbot_speech::models::requires_llama_runtime(&settings.transcription_model) {
+            ids.push(RUNTIME_ID.to_string());
+        }
     }
     ids.extend(lokalbot_speech::models::supporting_ids(
         settings.multi_speaker_diarization,
@@ -73,7 +74,7 @@ pub fn model_bytes(id: &str, settings: &Settings) -> u64 {
         return lokalbot_ai::ocr::languages_size();
     }
     lokalbot_speech::models::find(id)
-        .map(|m| m.archive.size)
+        .map(lokalbot_speech::models::SpeechModel::size_bytes)
         .unwrap_or(0)
 }
 
@@ -98,6 +99,8 @@ pub fn models_in_use(settings: &Settings) -> Vec<String> {
         ids.push(lokalbot_ai::ocr::OCR_MODEL_ID.to_string());
         ids.push(lokalbot_ai::ocr::OCR_LANGUAGES_ID.to_string());
     }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
     ids
 }
 
@@ -152,6 +155,23 @@ pub(super) fn model_purpose(id: &str) -> &'static str {
     }
 }
 
+fn downloadable_model_id(patch: &ModelPatch) -> Option<&str> {
+    if let Some(id) = patch.transcription.as_deref() {
+        if lokalbot_speech::models::is_remote(id) {
+            return None;
+        }
+        return Some(id);
+    }
+    patch
+        .assistant_model_id
+        .as_deref()
+        .or(patch.autocomplete_model_id.as_deref())
+}
+
+fn shows_download_mark(checked: bool, model_id: Option<&str>, installed: &[String]) -> bool {
+    !checked && model_id.is_some_and(|id| !installed.iter().any(|have| have == id))
+}
+
 pub fn size_label(bytes: u64) -> String {
     let gb = bytes as f64 / 1_000_000_000.0;
     if gb >= 1.0 {
@@ -192,10 +212,8 @@ impl Preset {
             Preset::Balanced => 0,
             Preset::Lightweight => 1,
         };
-        (
-            DEFAULT_SPEECH_MODEL,
-            lokalbot_ai::catalog::PRESETS[index].think,
-        )
+        let preset = &lokalbot_ai::catalog::PRESETS[index];
+        (preset.transcribe, preset.think)
     }
 
     pub fn summary(self) -> String {
@@ -225,6 +243,31 @@ impl Preset {
             ..Default::default()
         }
     }
+}
+
+pub(crate) fn default_model_upgrade_patch(
+    offer: &lokalbot_ai::catalog::DefaultModelUpgradeOffer,
+) -> ModelPatch {
+    ModelPatch {
+        transcription: offer.transcribe_target().map(str::to_string),
+        backend: offer.think_target().map(|_| SummarizerBackend::BuiltIn),
+        assistant_model_id: offer.think_target().map(str::to_string),
+        autocomplete_model_id: offer.autocomplete_target().map(str::to_string),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn default_model_upgrade_download_bytes(
+    offer: &lokalbot_ai::catalog::DefaultModelUpgradeOffer,
+    settings: &Settings,
+    installed: &[String],
+) -> u64 {
+    default_model_upgrade_patch(offer)
+        .needs(settings)
+        .into_iter()
+        .filter(|id| !installed.iter().any(|have| have == id))
+        .map(|id| model_bytes(&id, settings))
+        .sum()
 }
 
 pub(super) fn budget_label(budget: GenerationBudget) -> &'static str {
@@ -482,47 +525,55 @@ impl SettingsPage {
     }
 
     pub(super) fn change_button(&self, role: Role, cx: &mut Context<Self>) -> AnyElement {
-        let settings = self.data.read(cx).settings.clone();
+        let (settings, installed) = {
+            let data = self.data.read(cx);
+            (data.settings.clone(), data.models.installed.clone())
+        };
         let page = cx.entity();
         let options: Vec<ModelChoice> = match role {
-            Role::Transcribe => lokalbot_speech::models::transcription_models()
-                .iter()
-                .map(|m| {
-                    (
-                        SharedString::from(format!(
-                            "{} · {}",
-                            m.display_name,
-                            size_label(m.archive.size)
-                        )),
-                        settings.transcription_model == m.id,
-                        ModelPatch {
-                            transcription: Some(m.id.to_string()),
-                            ..Default::default()
-                        },
-                        m.display_name.to_string(),
-                    )
-                })
-                .collect(),
+            Role::Transcribe => lokalbot_speech::models::visible_transcription_models(
+                Some(&settings.transcription_model),
+                &installed,
+            )
+            .map(|m| {
+                (
+                    SharedString::from(format!(
+                        "{} · {}",
+                        m.display_name,
+                        size_label(m.size_bytes())
+                    )),
+                    settings.transcription_model == m.id,
+                    ModelPatch {
+                        transcription: Some(m.id.to_string()),
+                        ..Default::default()
+                    },
+                    m.display_name.to_string(),
+                )
+            })
+            .collect(),
             Role::Think => {
-                let mut items: Vec<ModelChoice> = lokalbot_ai::catalog::think_entries()
-                    .map(|m| {
-                        (
-                            SharedString::from(format!(
-                                "{} · {}",
-                                m.display_name,
-                                size_label(m.size_bytes)
-                            )),
-                            settings.summarizer_backend == SummarizerBackend::BuiltIn
-                                && settings.built_in_model_id == m.id,
-                            ModelPatch {
-                                backend: Some(SummarizerBackend::BuiltIn),
-                                assistant_model_id: Some(m.id.to_string()),
-                                ..Default::default()
-                            },
-                            m.display_name.to_string(),
-                        )
-                    })
-                    .collect();
+                let kept = (settings.summarizer_backend == SummarizerBackend::BuiltIn)
+                    .then_some(settings.built_in_model_id.as_str());
+                let mut items: Vec<ModelChoice> =
+                    lokalbot_ai::catalog::visible_think_entries(kept, &installed)
+                        .map(|m| {
+                            (
+                                SharedString::from(format!(
+                                    "{} · {}",
+                                    m.display_name,
+                                    size_label(m.size_bytes)
+                                )),
+                                settings.summarizer_backend == SummarizerBackend::BuiltIn
+                                    && settings.built_in_model_id == m.id,
+                                ModelPatch {
+                                    backend: Some(SummarizerBackend::BuiltIn),
+                                    assistant_model_id: Some(m.id.to_string()),
+                                    ..Default::default()
+                                },
+                                m.display_name.to_string(),
+                            )
+                        })
+                        .collect();
                 let server = |title: &'static str, backend| -> ModelChoice {
                     (
                         lokalbot_i18n::tr(title).into(),
@@ -544,9 +595,10 @@ impl SettingsPage {
                 }
                 items
             }
-            Role::Autocomplete => lokalbot_ai::catalog::autocomplete_entries(Some(
-                &settings.cotyping_built_in_model_id,
-            ))
+            Role::Autocomplete => lokalbot_ai::catalog::visible_autocomplete_entries(
+                Some(&settings.cotyping_built_in_model_id),
+                &installed,
+            )
             .map(|m| {
                 (
                     SharedString::from(format!(
@@ -594,16 +646,21 @@ impl SettingsPage {
             .small()
             .label(lokalbot_i18n::tr("Change…"))
             .disabled(self.models.setup.is_switching())
-            .dropdown_menu(move |mut menu, _, _| {
+            .dropdown_menu(move |mut menu, _, cx| {
+                let data = page.read(cx).data.clone();
+                let installed = data.read(cx).models.installed.clone();
                 menu = menu.scrollable(options.len() > 12);
                 for (label, checked, patch, title) in options.iter() {
                     let page = page.clone();
                     let patch = patch.clone();
                     let title = title.clone();
                     let already = *checked;
+                    let needs_download =
+                        shows_download_mark(already, downloadable_model_id(&patch), &installed);
                     menu = menu.item(
                         PopupMenuItem::new(label.clone())
                             .checked(*checked)
+                            .when(needs_download, |item| item.icon(Icon::new(Ico::Download)))
                             .on_click(move |_, _, cx| {
                                 if already {
                                     return;
@@ -1552,6 +1609,48 @@ mod tests {
     }
 
     #[test]
+    fn the_change_menu_marks_only_models_that_still_need_a_download() {
+        let installed = ["qwen3.5-0.8b".to_string()];
+        assert!(!shows_download_mark(true, Some("qwen3.5-0.8b"), &installed));
+        assert!(!shows_download_mark(
+            false,
+            Some("qwen3.5-0.8b"),
+            &installed
+        ));
+        assert!(shows_download_mark(false, Some("qwen3.5-4b"), &installed));
+        assert!(!shows_download_mark(true, Some("qwen3.5-4b"), &installed));
+        assert!(!shows_download_mark(false, None, &installed));
+        let server = ModelPatch {
+            backend: Some(SummarizerBackend::Ollama),
+            ..ModelPatch::default()
+        };
+        assert!(downloadable_model_id(&server).is_none());
+        let local = ModelPatch {
+            assistant_model_id: Some("qwen3.5-4b".into()),
+            ..ModelPatch::default()
+        };
+        assert_eq!(downloadable_model_id(&local), Some("qwen3.5-4b"));
+        let autocomplete = ModelPatch {
+            autocomplete_model_id: Some("gemma4-e2b-lokalbot-v4-q5".into()),
+            ..ModelPatch::default()
+        };
+        assert_eq!(
+            downloadable_model_id(&autocomplete),
+            Some("gemma4-e2b-lokalbot-v4-q5")
+        );
+        let remote = ModelPatch {
+            transcription: Some(lokalbot_core::remote_transcription::MODEL_ID.into()),
+            ..ModelPatch::default()
+        };
+        assert!(downloadable_model_id(&remote).is_none());
+        let speech = ModelPatch {
+            transcription: Some("qwen3-asr-0.6b".into()),
+            ..ModelPatch::default()
+        };
+        assert_eq!(downloadable_model_id(&speech), Some("qwen3-asr-0.6b"));
+    }
+
+    #[test]
     fn presets_round_trip() {
         let mut settings = Settings::default();
         Preset::Balanced.patch().apply(&mut settings);
@@ -1560,5 +1659,36 @@ mod tests {
         assert_eq!(size_label(2_740_937_888), "2.7 GB");
         assert_eq!(size_label(730_895_584), "731 MB");
         assert_eq!(model_name("qwen3.5-4b"), "Qwen3.5 4B");
+    }
+
+    #[test]
+    fn default_model_upgrade_download_bytes_includes_missing_runtime() {
+        let settings = Settings {
+            transcription_model: lokalbot_ai::catalog::PREVIOUS_COMPACT_TRANSCRIBE_ID.into(),
+            summarizer_backend: SummarizerBackend::Ollama,
+            ..Settings::default()
+        };
+        let target = lokalbot_ai::catalog::LIGHTWEIGHT_TRANSCRIBE_ID.to_string();
+        let mut weights_only = vec![target];
+        weights_only.extend(lokalbot_speech::models::supporting_ids(
+            settings.multi_speaker_diarization,
+        ));
+        let offer =
+            lokalbot_ai::catalog::DefaultModelUpgradeOffer::current(&settings, &weights_only)
+                .unwrap();
+        assert_eq!(offer.total_download_bytes(), 0);
+        let runtime_bytes = model_bytes(RUNTIME_ID, &settings);
+        assert!(runtime_bytes > 0);
+        assert_eq!(
+            default_model_upgrade_download_bytes(&offer, &settings, &weights_only),
+            runtime_bytes
+        );
+
+        let mut with_runtime = weights_only;
+        with_runtime.push(RUNTIME_ID.to_string());
+        assert_eq!(
+            default_model_upgrade_download_bytes(&offer, &settings, &with_runtime),
+            0
+        );
     }
 }

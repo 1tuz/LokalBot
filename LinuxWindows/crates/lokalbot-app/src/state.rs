@@ -312,7 +312,7 @@ pub struct AppData {
     pub calendar: lokalbot_engine::CalendarSnapshot,
     pub companion: lokalbot_engine::CompanionSnapshot,
     pub pairing_prompt: Option<u64>,
-    pub meeting_preparation: Option<lokalbot_engine::MeetingPreparation>,
+    pub meeting_preparations: HashMap<String, lokalbot_engine::MeetingPreparation>,
     pub sample_setup: Option<crate::sample::SampleSetup>,
     pub routines: lokalbot_engine::routines::RoutineStatus,
     pub retention: lokalbot_engine::RetentionStatus,
@@ -380,7 +380,7 @@ impl DownloadProgress {
         if self.total_bytes == 0 {
             0.0
         } else {
-            self.done_bytes as f32 / self.total_bytes as f32
+            (self.done_bytes as f64 / self.total_bytes as f64) as f32
         }
     }
 }
@@ -518,7 +518,7 @@ impl AppData {
             attached_asks: Default::default(),
             files: Default::default(),
             agent_notes: Default::default(),
-            meeting_preparation: None,
+            meeting_preparations: HashMap::new(),
             sample_setup: None,
             routines: Default::default(),
             retention: Default::default(),
@@ -1188,7 +1188,7 @@ pub enum AppEvent {
     ToggleDictation,
     CancelDictation,
     MeetingDetected {
-        app_name: String,
+        call_id: Uuid,
         title: String,
     },
     SaveApiKey(String),
@@ -1200,6 +1200,10 @@ pub enum AppEvent {
     PrepareMeeting {
         event: Box<lokalbot_core::calendar::CalendarEvent>,
         generate: bool,
+    },
+    PrepareMeetings {
+        events: Vec<lokalbot_core::calendar::CalendarEvent>,
+        primary_id: Option<String>,
     },
     RunRoutine(lokalbot_core::settings::MemoryRoutineKind),
     RunRetentionNow,

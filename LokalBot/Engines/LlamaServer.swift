@@ -2,15 +2,85 @@ import Foundation
 import Darwin
 
 enum MainLLMRuntimePolicy {
+    struct LargeMoEProfile: Equatable {
+        let fullOffloadMiB: Int
+        let baseResidentMiB: Int
+    }
+
     static let contextTokens = 32_768
     static let highReasoningBudgetTokens = 8_192
+    static let maxConcurrentRequests = 2
+    static let kvCacheType = "q8_0"
+    static let macOSWiredMemoryPercent: UInt64 = 70
+    static let minimumMoECacheMiB = 1_024
+    static let moeCacheGranularityMiB = 512
+
     static let serverExtraArguments = [
+        "--parallel", String(maxConcurrentRequests),
+        "--kv-unified",
+        "--ubatch-size", "2048",
         "--cache-ram", "2048",
+        "--cache-type-k", kvCacheType,
+        "--cache-type-v", kvCacheType,
+        "--flash-attn", "on",
         "--reasoning", "auto",
     ]
 
+    static func largeMoEProfile(forModelID modelID: String) -> LargeMoEProfile? {
+        switch modelID {
+        case "qwen4-35b-a3b":
+            return LargeMoEProfile(fullOffloadMiB: 22_000, baseResidentMiB: 4_096)
+        case "qwen3.6-35b-a3b", "inkling-2-mini":
+            return LargeMoEProfile(fullOffloadMiB: 19_500, baseResidentMiB: 3_584)
+        default:
+            return nil
+        }
+    }
+
+    static func catalogModelID(forModelURL url: URL) -> String? {
+        let name = url.lastPathComponent
+        return ModelCatalog.entries.first(where: { $0.fileName == name })?.id
+    }
+
+    static func moeCacheMiB(
+        forModelID modelID: String,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int? {
+        guard let profile = largeMoEProfile(forModelID: modelID) else { return nil }
+        let wiredBudgetMiB = Int((physicalMemoryBytes * macOSWiredMemoryPercent / 100) / 1_048_576)
+        guard wiredBudgetMiB < profile.fullOffloadMiB else { return nil }
+        let availableMiB = max(minimumMoECacheMiB, wiredBudgetMiB - profile.baseResidentMiB)
+        let aligned = (availableMiB / moeCacheGranularityMiB) * moeCacheGranularityMiB
+        return max(minimumMoECacheMiB, aligned)
+    }
+
+    static func modelExtraArguments(
+        forModelID modelID: String,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> [String] {
+        guard largeMoEProfile(forModelID: modelID) != nil else { return [] }
+        var args = ["--spec-type", "ngram-mod"]
+        if let cacheMiB = moeCacheMiB(forModelID: modelID, physicalMemoryBytes: physicalMemoryBytes) {
+            args.append(contentsOf: ["--cpu-moe", "--moe-cache-mib", String(cacheMiB)])
+        }
+        return args
+    }
+
+    static func modelExtraArguments(
+        forModelURL url: URL,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> [String] {
+        guard let modelID = catalogModelID(forModelURL: url) else { return [] }
+        return modelExtraArguments(forModelID: modelID, physicalMemoryBytes: physicalMemoryBytes)
+    }
+
     static func requestOverrides(for modelID: String) -> [String: Any] {
         switch modelID {
+        case "qwen4-35b-a3b":
+            return [
+                "min_p": 0.0,
+                "top_k": 20,
+            ]
         case "lfm2.5-2.6b":
             return [
                 "temperature": 0.1,
@@ -27,10 +97,46 @@ enum MainLLMRuntimePolicy {
 
 actor LlamaServer {
 
-    static let shared = LlamaServer(
-        role: .main, contextTokens: MainLLMRuntimePolicy.contextTokens,
-        extraArgs: MainLLMRuntimePolicy.serverExtraArguments,
-        runtimeAllowanceBytes: 3 * 1_073_741_824)
+    static let lowMemoryThresholdBytes: UInt64 = 16 * 1_073_741_824
+
+    struct MainRuntimeConfiguration: Equatable {
+        let contextTokens: Int
+        let extraArgs: [String]
+        let runtimeAllowanceBytes: Int64
+    }
+
+    static func mainRuntimeConfiguration(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> MainRuntimeConfiguration {
+        if physicalMemoryBytes < lowMemoryThresholdBytes {
+            return MainRuntimeConfiguration(
+                contextTokens: 16_384,
+                extraArgs: [
+                    "--parallel", "1",
+                    "--kv-unified",
+                    "--ubatch-size", "1024",
+                    "--cache-ram", "512",
+                    "--cache-type-k", MainLLMRuntimePolicy.kvCacheType,
+                    "--cache-type-v", MainLLMRuntimePolicy.kvCacheType,
+                    "--flash-attn", "on",
+                    "--reasoning", "auto",
+                ],
+                runtimeAllowanceBytes: 1_536 * 1_048_576)
+        }
+        return MainRuntimeConfiguration(
+            contextTokens: MainLLMRuntimePolicy.contextTokens,
+            extraArgs: MainLLMRuntimePolicy.serverExtraArguments,
+            runtimeAllowanceBytes: 3 * 1_073_741_824)
+    }
+
+    static let shared: LlamaServer = {
+        let config = mainRuntimeConfiguration()
+        return LlamaServer(
+            role: .main,
+            contextTokens: config.contextTokens,
+            extraArgs: config.extraArgs,
+            runtimeAllowanceBytes: config.runtimeAllowanceBytes)
+    }()
     static let embedder = LlamaServer(role: .embedder, contextTokens: 2_048,
                                       extraArgs: ["--embeddings", "-b", "2048", "-ub", "2048",
                                                   "--parallel", "1"],
@@ -46,37 +152,46 @@ actor LlamaServer {
     private let extraArgs: [String]
     private let environment: [String: String]
     private let runtimeAllowanceBytes: Int64
+    private let physicalMemoryBytes: UInt64
     nonisolated var baseURL: URL { URL(string: "http://127.0.0.1:\(port)/v1")! }
 
     init(role: LlamaServerRole, contextTokens: Int, extraArgs: [String],
          environment: [String: String] = [:],
-         runtimeAllowanceBytes: Int64 = 512 * 1_048_576) {
+         runtimeAllowanceBytes: Int64 = 512 * 1_048_576,
+         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) {
         self.init(port: role.port, role: role, contextTokens: contextTokens,
                   extraArgs: extraArgs, environment: environment,
-                  runtimeAllowanceBytes: runtimeAllowanceBytes)
+                  runtimeAllowanceBytes: runtimeAllowanceBytes,
+                  physicalMemoryBytes: physicalMemoryBytes)
     }
 
     init(port: Int, contextTokens: Int, extraArgs: [String],
-         runtimeAllowanceBytes: Int64 = 512 * 1_048_576) {
+         runtimeAllowanceBytes: Int64 = 512 * 1_048_576,
+         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) {
         self.init(port: port, role: nil, contextTokens: contextTokens,
                   extraArgs: extraArgs, environment: [:],
-                  runtimeAllowanceBytes: runtimeAllowanceBytes)
+                  runtimeAllowanceBytes: runtimeAllowanceBytes,
+                  physicalMemoryBytes: physicalMemoryBytes)
     }
 
     private init(port: Int, role: LlamaServerRole?, contextTokens: Int, extraArgs: [String],
-                 environment: [String: String], runtimeAllowanceBytes: Int64) {
+                 environment: [String: String], runtimeAllowanceBytes: Int64,
+                 physicalMemoryBytes: UInt64) {
         self.port = port
         self.role = role
         self.contextTokens = contextTokens
         self.extraArgs = extraArgs
         self.environment = environment
         self.runtimeAllowanceBytes = runtimeAllowanceBytes
+        self.physicalMemoryBytes = physicalMemoryBytes
     }
 
     private var process: Process?
     private var processStartedAt: Date?
     private var loadedModelPath: String?
+    private var loadedProjectorPath: String?
     private var loadedAuthenticationToken: String?
+    private var loadedUnifiedMode: Bool?
     private var residencyGeneration: UUID?
     private var outputTail: LlamaServerOutputTail?
     private let startup = AsyncSingleFlight()
@@ -120,42 +235,65 @@ actor LlamaServer {
 
 
     func ensureRunning(modelAt url: URL) async throws {
+        try await ensureRunning(modelAt: url, projectorAt: nil)
+    }
+
+    func ensureRunning(modelAt url: URL, projectorAt projectorURL: URL?) async throws {
         while true {
-            if let process, process.isRunning, loadedModelPath == url.path,
-               await healthy(), await healthyServingExpectedConfiguration(modelAt: url) {
-                await registerResidency(modelAt: url)
+            if let process, process.isRunning,
+               loadedModelPath == url.path,
+               loadedProjectorPath == projectorURL?.path,
+               await healthy(),
+               await healthyServingExpectedConfiguration(modelAt: url, projectorAt: projectorURL) {
+                await registerResidency(modelAt: url, projectorAt: projectorURL)
                 return
             }
             try await startup.run { [weak self] in
                 guard let self else {
                     throw ServerError.failedToStart("server was released during startup")
                 }
-                try await self.ensureRunningOnce(modelAt: url)
+                try await self.ensureRunningOnce(modelAt: url, projectorAt: projectorURL)
             }
-            guard loadedModelPath == url.path else { continue }
-            await registerResidency(modelAt: url)
+            guard loadedModelPath == url.path, loadedProjectorPath == projectorURL?.path else { continue }
+            await registerResidency(modelAt: url, projectorAt: projectorURL)
             return
         }
     }
 
-    private func ensureRunningOnce(modelAt url: URL) async throws {
-        if let process, process.isRunning, loadedModelPath == url.path,
-           await healthy(), await healthyServingExpectedConfiguration(modelAt: url) {
+    private func ensureRunningOnce(modelAt url: URL, projectorAt projectorURL: URL?) async throws {
+        if let process, process.isRunning,
+           loadedModelPath == url.path,
+           loadedProjectorPath == projectorURL?.path,
+           await healthy(),
+           await healthyServingExpectedConfiguration(modelAt: url, projectorAt: projectorURL) {
             return
         }
-        try await start(modelAt: url)
+        try await start(modelAt: url, projectorAt: projectorURL)
+    }
+
+    private func effectiveExtraArgs(modelAt url: URL, projectorAt projectorURL: URL?) -> [String] {
+        var args = extraArgs
+        if role == .main {
+            args.append(contentsOf: MainLLMRuntimePolicy.modelExtraArguments(
+                forModelURL: url,
+                physicalMemoryBytes: physicalMemoryBytes))
+        }
+        if let projectorURL, !args.contains("--mmproj") {
+            args.append(contentsOf: ["--mmproj", projectorURL.path])
+        }
+        return args
     }
 
     private nonisolated var residencyID: String { role?.residencyID ?? "llama-server:\(port)" }
 
-    private func registerResidency(modelAt url: URL) async {
-        let identity = activeProcessIdentity(modelAt: url)
+    private func registerResidency(modelAt url: URL, projectorAt projectorURL: URL?) async {
+        let identity = activeProcessIdentity(modelAt: url, projectorAt: projectorURL)
         let generation = UUID()
         residencyGeneration = generation
         await ModelResidency.shared.register(
             id: residencyID,
             label: url.lastPathComponent,
-            bytes: estimatedResidentBytes(modelAt: url),
+            bytes: estimatedResidentBytes(modelAt: url, projectorAt: projectorURL),
             processIdentifier: identity?.processIdentifier,
             processStartTime: identity?.startTime,
             generation: generation,
@@ -163,10 +301,12 @@ actor LlamaServer {
     }
 
     private func activeProcessIdentity(
-        modelAt url: URL
+        modelAt url: URL,
+        projectorAt projectorURL: URL?
     ) -> SystemResourceSampler.ProcessIdentity? {
         if let process, process.isRunning,
            loadedModelPath == url.path,
+           loadedProjectorPath == projectorURL?.path,
            let usage = SystemResourceSampler.processUsage(for: process.processIdentifier) {
             return usage.identity
         }
@@ -175,7 +315,7 @@ actor LlamaServer {
               marker.port == port,
               marker.modelPath == url.path,
               marker.contextTokens == Optional(contextTokens),
-              marker.extraArgs == Optional(extraArgs),
+              marker.extraArgs == Optional(effectiveExtraArgs(modelAt: url, projectorAt: projectorURL)),
               kill(marker.pid, 0) == 0,
               Self.processPath(for: marker.pid) == marker.binaryPath,
               let usage = SystemResourceSampler.processUsage(for: marker.pid)
@@ -183,7 +323,7 @@ actor LlamaServer {
         return usage.identity
     }
 
-    private func start(modelAt url: URL) async throws {
+    private func start(modelAt url: URL, projectorAt projectorURL: URL?) async throws {
         await stop()
         ownershipLock = try LocalRuntimeOwnershipLock.acquire(
             at: pidMarkerURL.appendingPathExtension("owner-lock"))
@@ -201,27 +341,48 @@ actor LlamaServer {
             throw ServerError.failedToStart(
                 "port \(port) is already in use. Close the other LokalBot instance or local server and try again")
         }
+        let launchExtraArgs = effectiveExtraArgs(modelAt: url, projectorAt: projectorURL)
         let loadReservation = await ModelResidency.shared.willLoad(
             id: residencyID,
-            bytes: estimatedResidentBytes(modelAt: url),
+            bytes: estimatedResidentBytes(modelAt: url, projectorAt: projectorURL),
             currentReservedBytes: { Int64(clamping: ModelRuntimeRegistry.shared.totalEstimatedBytes) })
         do {
             try Task.checkCancellation()
             let authenticationToken = authenticationToken()
+            let unifiedPlan = UnifiedInferMode.launchPlan(
+                role: role,
+                llamaServerBinary: binary,
+                modelURL: url,
+                modelID: MainLLMRuntimePolicy.catalogModelID(forModelURL: url),
+                projectorURL: projectorURL,
+                port: port,
+                contextTokens: contextTokens,
+                authenticationToken: authenticationToken,
+                physicalMemoryBytes: physicalMemoryBytes)
+            let launchedBinary = unifiedPlan?.executableURL ?? binary
             let process = Process()
-            process.executableURL = binary
-            process.arguments = [
-                "-m", url.path,
-                "--host", "127.0.0.1", "--port", String(port),
-                "-c", String(contextTokens),
-                "-ngl", "99",
-                "--jinja",
-                "--no-webui",
-                "--api-key", authenticationToken,
-            ] + extraArgs
-            if !environment.isEmpty {
-                process.environment = ProcessInfo.processInfo.environment
-                    .merging(environment) { _, added in added }
+            process.executableURL = launchedBinary
+            if let unifiedPlan {
+                process.arguments = unifiedPlan.arguments
+                var merged = ProcessInfo.processInfo.environment
+                merged.merge(environment) { _, added in added }
+                merged.merge(unifiedPlan.environmentAdditions) { _, added in added }
+                process.environment = merged
+                lokalbotLog("lokalbot-inferd unified mode enabled port=\(port) model=\(url.lastPathComponent)")
+            } else {
+                process.arguments = [
+                    "-m", url.path,
+                    "--host", "127.0.0.1", "--port", String(port),
+                    "-c", String(contextTokens),
+                    "-ngl", "99",
+                    "--jinja",
+                    "--no-webui",
+                    "--api-key", authenticationToken,
+                ] + launchExtraArgs
+                if !environment.isEmpty {
+                    process.environment = ProcessInfo.processInfo.environment
+                        .merging(environment) { _, added in added }
+                }
             }
             process.standardOutput = FileHandle.nullDevice
             let output = LlamaServerOutputTail()
@@ -244,14 +405,16 @@ actor LlamaServer {
             outputTail = output
             processStartedAt = Date()
             loadedModelPath = url.path
+            loadedProjectorPath = projectorURL?.path
             loadedAuthenticationToken = authenticationToken
+            loadedUnifiedMode = unifiedPlan != nil
             writePidMarker(LocalLlamaServerMarker(
                 pid: process.processIdentifier,
                 port: port,
-                binaryPath: binary.path,
+                binaryPath: launchedBinary.path,
                 modelPath: url.path,
                 contextTokens: contextTokens,
-                extraArgs: extraArgs,
+                extraArgs: launchExtraArgs,
                 authenticationToken: authenticationToken,
                 ownerID: ownerID,
                 ownerPID: getpid(),
@@ -278,15 +441,24 @@ actor LlamaServer {
         }
     }
 
-    private func estimatedResidentBytes(modelAt url: URL) -> Int64 {
-        var total = ModelResidency.weightBytes(at: url)
-        if let projectorFlag = extraArgs.firstIndex(of: "--mmproj"),
-           extraArgs.indices.contains(projectorFlag + 1) {
-            total = Self.saturatingAdd(
-                total,
-                ModelResidency.weightBytes(
-                    at: URL(fileURLWithPath: extraArgs[projectorFlag + 1])))
+    private func estimatedResidentBytes(modelAt url: URL, projectorAt projectorURL: URL?) -> Int64 {
+        let launchExtraArgs = effectiveExtraArgs(modelAt: url, projectorAt: projectorURL)
+        var projectorBytes: Int64 = 0
+        if let projectorFlag = launchExtraArgs.firstIndex(of: "--mmproj"),
+           launchExtraArgs.indices.contains(projectorFlag + 1) {
+            projectorBytes = ModelResidency.weightBytes(
+                at: URL(fileURLWithPath: launchExtraArgs[projectorFlag + 1]))
         }
+        if role == .main,
+           let modelID = MainLLMRuntimePolicy.catalogModelID(forModelURL: url),
+           let profile = MainLLMRuntimePolicy.largeMoEProfile(forModelID: modelID),
+           let cacheMiB = MainLLMRuntimePolicy.moeCacheMiB(
+               forModelID: modelID,
+               physicalMemoryBytes: physicalMemoryBytes) {
+            let cachedTotal = Int64(profile.baseResidentMiB + cacheMiB) * 1_048_576
+            return Self.saturatingAdd(cachedTotal, projectorBytes)
+        }
+        let total = Self.saturatingAdd(ModelResidency.weightBytes(at: url), projectorBytes)
         return Self.saturatingAdd(total, max(0, runtimeAllowanceBytes))
     }
 
@@ -304,13 +476,21 @@ actor LlamaServer {
         return result.overflow ? .max : result.partialValue
     }
 
+    static func restartAllLocalInferenceServers() async {
+        await shared.stop()
+        await embedder.stop()
+        await cotyping.stop()
+    }
+
     func stop() async {
         let old = process
         let generation = residencyGeneration
         process = nil
         processStartedAt = nil
         loadedModelPath = nil
+        loadedProjectorPath = nil
         loadedAuthenticationToken = nil
+        loadedUnifiedMode = nil
         residencyGeneration = nil
         outputTail = nil
         if let old {
@@ -355,7 +535,9 @@ actor LlamaServer {
         process = nil
         processStartedAt = nil
         loadedModelPath = nil
+        loadedProjectorPath = nil
         loadedAuthenticationToken = nil
+        loadedUnifiedMode = nil
         residencyGeneration = nil
         ownershipLock = nil
         removePidMarker(ifMatching: processIdentifier)
@@ -486,14 +668,27 @@ actor LlamaServer {
         return Self.servesModel(at: url, names: Self.servedModelNames(from: data))
     }
 
-    private func healthyServingExpectedConfiguration(modelAt url: URL) async -> Bool {
-        guard await healthyServing(modelAt: url),
+    private func healthyServingExpectedConfiguration(modelAt url: URL, projectorAt projectorURL: URL?) async -> Bool {
+        let expectedUnified = (try? installedBinary()).flatMap {
+            UnifiedInferMode.launchPlan(
+                role: role,
+                llamaServerBinary: $0,
+                modelURL: url,
+                modelID: MainLLMRuntimePolicy.catalogModelID(forModelURL: url),
+                projectorURL: projectorURL,
+                port: port,
+                contextTokens: contextTokens,
+                authenticationToken: authenticationToken(),
+                physicalMemoryBytes: physicalMemoryBytes)
+        } != nil
+        guard loadedUnifiedMode == expectedUnified,
+              await healthyServing(modelAt: url),
               let marker = readPidMarker(),
               marker.ownerID == ownerID,
               marker.port == port,
               marker.modelPath == url.path,
               marker.contextTokens == Optional(contextTokens),
-              marker.extraArgs == Optional(extraArgs),
+              marker.extraArgs == Optional(effectiveExtraArgs(modelAt: url, projectorAt: projectorURL)),
               kill(marker.pid, 0) == 0,
               Self.processPath(for: marker.pid) == marker.binaryPath
         else { return false }
@@ -505,7 +700,14 @@ actor LlamaServer {
     }
 
     nonisolated static func servesModel(at url: URL, names: Set<String>) -> Bool {
-        names.contains(url.path) || names.contains(modelMatchKey(for: url))
+        if names.contains(url.path) || names.contains(modelMatchKey(for: url)) {
+            return true
+        }
+        if let catalogID = MainLLMRuntimePolicy.catalogModelID(forModelURL: url),
+           names.contains(catalogID) {
+            return true
+        }
+        return false
     }
 
     nonisolated static func servedModelNames(from data: Data) -> Set<String> {

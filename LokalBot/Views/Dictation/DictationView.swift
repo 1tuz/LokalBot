@@ -50,6 +50,15 @@ struct DictationSettingsSections: View {
         }
     }
 
+    private func dictationShortcutProblem(_ candidate: DictationShortcut) -> DictationShortcut.Problem? {
+        if let problem = candidate.problem { return problem }
+        if candidate == app.settings.quickRecallShortcut { return .usedByAsk }
+        if candidate == app.settings.selectionActionsShortcut { return .usedBySelectionActions }
+        if candidate == app.settings.windowHandoffShortcut { return .usedByWindowHandoff }
+        if candidate == app.settings.shadowShortcut { return .usedByShadow }
+        return nil
+    }
+
     private var shortcutSection: some View {
         Section("Shortcut") {
             LabeledContent {
@@ -58,12 +67,7 @@ struct DictationSettingsSections: View {
                     defaultShortcut: .handyDefault,
                     accessibilityIdentifier: "settings.dictationShortcut",
                     changeHelp: "Change the dictation shortcut",
-                    validate: { candidate in
-                        candidate.problem
-                            ?? (candidate == app.settings.quickRecallShortcut ? .usedByAsk : nil)
-                            ?? (candidate == app.settings.selectionActionsShortcut ? .usedBySelectionActions : nil)
-                            ?? (candidate == app.settings.windowHandoffShortcut ? .usedByWindowHandoff : nil)
-                    },
+                    validate: dictationShortcutProblem,
                     onRecordingChanged: { app.setShortcutRecording($0) })
             } label: {
                 Text("Shortcut").accessibilityIdentifier("dictation.form")
@@ -178,6 +182,8 @@ struct DictationSettingsSections: View {
                 .settingTarget("settings.dictationLivePreview", selected: app.focusedSettingID)
             SettingsSwitchRow("Play a sound when the microphone is ready", isOn: $app.settings.dictationPlaysStartSound)
                 .settingTarget("settings.dictationPlaysStartSound", selected: app.focusedSettingID)
+            SettingsSwitchRow("Pause media while dictating", isOn: $app.settings.dictationPauseMedia)
+                .settingTarget("settings.dictationPauseMedia", selected: app.focusedSettingID)
             SettingsSwitchRow("Keep the audio files", isOn: $app.settings.dictationRetainAudio)
                 .settingTarget("settings.dictationRetainAudio", selected: app.focusedSettingID)
         }

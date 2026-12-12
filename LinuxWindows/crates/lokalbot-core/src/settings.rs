@@ -90,6 +90,7 @@ pub struct Settings {
     pub agent_reasoning_level: Option<ReasoningLevel>,
     pub semantic_search_enabled: bool,
     pub llama_backend: String,
+    pub unified_inference_enabled: bool,
 
     pub dictation_enabled: bool,
     pub dictation_intent: DictationIntent,
@@ -269,7 +270,7 @@ impl Default for Settings {
             coding_agent_reads_t3_code: true,
             coding_agent_evidence_confirmed: false,
 
-            excluded_apps: "1Password, Bitwarden, KeePassXC, KeePass".into(),
+            excluded_apps: "1Password, Bitwarden, KeePassXC, KeePass, Proton Pass, Dashlane, Ghostty, Warp, WezTerm, Alacritty, Kitty".into(),
             excluded_screen_domains: String::new(),
             retention_days: 14,
             keep_ocr_text_forever: false,
@@ -277,7 +278,7 @@ impl Default for Settings {
             approved_remote_transcription_origins: Vec::new(),
             approved_remote_autocomplete_origins: Vec::new(),
 
-            transcription_model: "qwen3-asr-0.6b".into(),
+            transcription_model: "qwen3-asr-1.7b-lokalbot-v3".into(),
             transcription_language: "auto".into(),
             transcription_prompt: String::new(),
             auto_transcription_vocabulary: true,
@@ -297,6 +298,7 @@ impl Default for Settings {
             agent_reasoning_level: None,
             semantic_search_enabled: true,
             llama_backend: "auto".into(),
+            unified_inference_enabled: false,
 
             dictation_enabled: false,
             dictation_intent: DictationIntent::Transcribe,
@@ -315,8 +317,8 @@ impl Default for Settings {
             cotyping_debounce_ms: 160,
             cotyping_multi_line: false,
             cotyping_accept_granularity: AcceptGranularity::Word,
-            cotyping_built_in_model_id: "gemma4-e2b-lokalbot-v4".into(),
-            cotyping_excluded_apps: "1Password, Bitwarden, KeePassXC, KeePass".into(),
+            cotyping_built_in_model_id: "gemma4-e2b-lokalbot-v4-q5".into(),
+            cotyping_excluded_apps: "1Password, Bitwarden, KeePassXC, KeePass, Proton Pass, Dashlane, Ghostty, Warp, WezTerm, Alacritty, Kitty".into(),
             cotyping_excluded_domains: String::new(),
             cotyping_use_visible_context: true,
             cotyping_use_meeting_memory: false,
@@ -359,10 +361,10 @@ impl Default for Settings {
             companion_share_transcripts: true,
             companion_share_digests: true,
             companion_share_timeline: true,
-            companion_share_window_titles: true,
+            companion_share_window_titles: false,
             companion_share_people: true,
             companion_share_projects: true,
-            companion_history: 0,
+            companion_history: 90,
             companion_answers_questions: true,
             companion_accepts_recordings: true,
             companion_port: 17890,
@@ -389,7 +391,7 @@ impl Default for Settings {
             cotyping_pause_in_low_power_mode: true,
             cotyping_suggest_in_integrated_terminals: false,
             cotyping_use_app_context: true,
-            cotyping_use_clipboard: true,
+            cotyping_use_clipboard: false,
             cotyping_use_window_text: true,
             cotyping_use_screen_memory: false,
             cotyping_use_local_learning: true,
@@ -469,10 +471,29 @@ impl Settings {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
         };
-        match serde_json::from_slice::<Settings>(&bytes) {
+        let raw_keys: Option<HashSet<String>> = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.as_object().map(|obj| obj.keys().cloned().collect()));
+        let mut settings = match serde_json::from_slice::<Settings>(&bytes) {
             Ok(settings) => settings,
             Err(_) => Self::load_field_by_field(&bytes),
+        };
+        if let Some(keys) = raw_keys {
+            if !keys.contains("cotypingUseVisibleContext") {
+                settings.cotyping_use_visible_context = false;
+            }
+            if !keys.contains("cotypingUseWindowText") {
+                settings.cotyping_use_window_text = false;
+            }
         }
+        settings.retention_days = if settings.retention_days == 0 {
+            14
+        } else {
+            settings.retention_days.clamp(1, 3650)
+        };
+        settings.screenshot_interval_minutes =
+            settings.screenshot_interval_minutes.clamp(0.5, 60.0);
+        settings
     }
 
     fn load_field_by_field(bytes: &[u8]) -> Self {
@@ -1178,9 +1199,9 @@ impl TryFrom<i32> for CotypingAcceptKey {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "i32", into = "i32")]
 pub enum CotypingFullAcceptKey {
-    #[default]
     Backtick,
     RightArrow,
+    #[default]
     DoubleTap,
     Off,
 }
@@ -1317,6 +1338,22 @@ mod tests {
         assert_eq!(back, Settings::default());
         assert!(json.contains("\"autoRecordMode\":\"Ask via notification\""));
         assert!(json.contains("\"builtInModelID\":\"qwen3.5-4b-lokalbot-v4\""));
+        assert!(json.contains("\"unifiedInferenceEnabled\":false"));
+    }
+
+    #[test]
+    fn unified_inference_defaults_off_and_round_trips_with_the_mac_key() {
+        let older: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!older.unified_inference_enabled);
+
+        let enabled = Settings {
+            unified_inference_enabled: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(json["unifiedInferenceEnabled"], true);
+        let back: Settings = serde_json::from_value(json).unwrap();
+        assert!(back.unified_inference_enabled);
     }
 
     #[test]

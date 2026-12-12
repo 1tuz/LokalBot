@@ -1666,6 +1666,8 @@ fn seed_people_and_projects(paths: &LibraryPaths, clock: &Clock) -> Result<()> {
         version: 1,
         tracked: vec![laptop.clone(), holiday],
         hidden_names: vec!["weekly".into()],
+        assignments: Vec::new(),
+        rules: Vec::new(),
     };
     write_json(&paths.projects_dir().join("tracked.json"), &projects)?;
     let date = |id: Uuid| {
@@ -1684,6 +1686,9 @@ fn seed_people_and_projects(paths: &LibraryPaths, clock: &Clock) -> Result<()> {
                 .format("%Y-%m-%d")
                 .to_string(),
         ),
+        source_kind: None,
+        day_key: None,
+        source_title: None,
     };
     let summary = ProjectSummary {
         project_id: format!("tracked:{}", crate::ids::uuid_upper(&laptop.id)),
@@ -1695,6 +1700,8 @@ fn seed_people_and_projects(paths: &LibraryPaths, clock: &Clock) -> Result<()> {
         ],
         open_questions: vec!["Does sales need anything more than a light laptop?".into()],
         meeting_ids: [mid(21), mid(31), mid(36)].iter().map(crate::ids::uuid_upper).collect(),
+        source_day_keys: Vec::new(),
+        evidence_sources: Vec::new(),
         evidence_fingerprint: crate::ids::fnv_hex("demo-laptop-refresh"),
         generated_at: whole_seconds(clock.anchor - Duration::minutes(30)),
         engine_name: ENGINE.into(),
@@ -1936,6 +1943,8 @@ mod tests {
         assert!(settings.onboarding_completed);
         let defaults = crate::Settings {
             onboarding_completed: true,
+            cotyping_use_visible_context: false,
+            cotyping_use_window_text: false,
             ..crate::Settings::default()
         };
         assert_eq!(settings, defaults);

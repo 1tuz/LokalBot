@@ -81,8 +81,11 @@ actor LlamaCotypingRuntime {
     private(set) var lastReplayDiagnostics = CotypingReplayDiagnostics()
     private var lastUsedUptime: TimeInterval?
     private var lastDecodeInstant: ContinuousClock.Instant?
+    private var idleUnloadTask: Task<Void, Never>?
     private var supportsPartialReuse = false
     private let decodeAbortState = LlamaDecodeAbortState()
+
+    private static let runtimeOverheadBytes: Int64 = 512 * 1_048_576
 
     private static let backendReady: Void = {
         llama_backend_init()
@@ -137,6 +140,8 @@ actor LlamaCotypingRuntime {
         }
         try requireActiveLoad(epoch: loadEpoch)
         if isLoaded, loadedModelPath == modelPath {
+            lastUsedUptime = ProcessInfo.processInfo.systemUptime
+            scheduleIdleUnload()
             await ModelResidency.shared.touch(id: Self.residencyID)
             try requireActiveLoad(epoch: loadEpoch)
             return
@@ -144,9 +149,10 @@ actor LlamaCotypingRuntime {
         loadInProgress = true
         defer { finishLoad() }
         releaseLoadedResources()
+        let estimatedBytes = ModelResidency.weightBytes(at: URL(fileURLWithPath: modelPath)) + Self.runtimeOverheadBytes
         let loadReservation = await ModelResidency.shared.willLoad(
             id: Self.residencyID,
-            bytes: ModelResidency.weightBytes(at: URL(fileURLWithPath: modelPath)),
+            bytes: estimatedBytes,
             currentReservedBytes: {
                 Int64(clamping: ModelRuntimeRegistry.shared.totalEstimatedBytes)
             })
@@ -214,12 +220,14 @@ actor LlamaCotypingRuntime {
             }
         }
         warmup()
+        lastUsedUptime = ProcessInfo.processInfo.systemUptime
+        scheduleIdleUnload()
         let generation = UUID()
         residencyGeneration = generation
         await ModelResidency.shared.register(
             id: Self.residencyID,
             label: URL(fileURLWithPath: modelPath).lastPathComponent + " · in-process",
-            bytes: ModelResidency.weightBytes(at: URL(fileURLWithPath: modelPath)),
+            bytes: estimatedBytes,
             generation: generation,
             unload: { [weak self] in await self?.unload() })
         do {
@@ -238,6 +246,7 @@ actor LlamaCotypingRuntime {
     static let residencyID = "cotyping-in-process"
 
     deinit {
+        idleUnloadTask?.cancel()
         let generation = residencyGeneration
         if let c = ctx { llama_free(c) }
         if let m = model { llama_model_free(m) }
@@ -266,6 +275,8 @@ actor LlamaCotypingRuntime {
 
     func prefill(promptTokens: [Int32]) throws {
         guard let ctx, !promptTokens.isEmpty else { return }
+        lastUsedUptime = ProcessInfo.processInfo.systemUptime
+        scheduleIdleUnload()
         let promptTokens = Self.boundedPromptTokens(
             promptTokens, contextSize: Int(llama_n_ctx(ctx)), outputReserve: 120)
         decodeAbortState.beginDecode()
@@ -307,6 +318,8 @@ actor LlamaCotypingRuntime {
     }
 
     private func releaseLoadedResources(scheduleResidencyUnregister: Bool = true) {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         let generation = residencyGeneration
         residencyGeneration = nil
         if let c = ctx { llama_free(c) }
@@ -337,6 +350,22 @@ actor LlamaCotypingRuntime {
     }
 
     nonisolated static let idleUnloadSeconds: TimeInterval = 60
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.idleUnloadSeconds))
+            guard !Task.isCancelled, let self else { return }
+            await self.unloadIfIdle()
+        }
+    }
+
+    private func unloadIfIdle() {
+        guard isLoaded, Self.isIdle(lastUsedUptime: lastUsedUptime, now: ProcessInfo.processInfo.systemUptime) else {
+            return
+        }
+        unload()
+    }
 
     nonisolated static func isIdle(lastUsedUptime: TimeInterval?, now: TimeInterval) -> Bool {
         guard let lastUsedUptime else { return true }
@@ -422,17 +451,18 @@ actor LlamaCotypingRuntime {
         lastLogitsPosition = nil
         lastLogitsToken = nil
         lastDecodeTokenCount = 0
-        var batch = llama_batch_init(Int32(tokens.count), 0, 1)
-        defer { llama_batch_free(batch) }
+        guard let batch = llama_batch_ext_init(ctx) else { return false }
+        defer { llama_batch_ext_free(batch) }
         for i in 0..<tokens.count {
-            batch.token[i] = tokens[i]
-            batch.pos[i] = startPos + Int32(i)
-            batch.n_seq_id[i] = 1
-            batch.seq_id[i]![0] = 0
-            batch.logits[i] = requestLogits && (!logitsLastOnly || i == tokens.count - 1) ? 1 : 0
+            var position = startPos + Int32(i)
+            let index = llama_batch_ext_add_token(batch, 0, tokens[i])
+            guard index >= 0,
+                  llama_batch_ext_set_pos(batch, index, &position),
+                  llama_batch_ext_set_output_logits(
+                      batch, index, requestLogits && (!logitsLastOnly || i == tokens.count - 1))
+            else { return false }
         }
-        batch.n_tokens = Int32(tokens.count)
-        let succeeded = llama_decode(ctx, batch) == 0
+        let succeeded = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0
         if succeeded, requestLogits {
             lastDecodeTokenCount = tokens.count
             lastLogitsPosition = startPos + Int32(tokens.count - 1)
@@ -499,6 +529,7 @@ actor LlamaCotypingRuntime {
         lastHealingTrace = healingTraceEnabled
             ? CotypingHealingTrace(promptTokens: promptTokens, requiredPrefix: requiredPrefixUTF8) : nil
         lastUsedUptime = ProcessInfo.processInfo.systemUptime
+        scheduleIdleUnload()
         let promptTokens = Self.boundedPromptTokens(
             promptTokens, contextSize: Int(llama_n_ctx(ctx)),
             outputReserve: maxTokens + requiredPrefixUTF8.count)

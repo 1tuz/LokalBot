@@ -127,6 +127,10 @@ pub fn handle_request(event: &AppEvent, cx: &mut App) -> bool {
             event: event.clone(),
             generate: *generate,
         },
+        AppEvent::PrepareMeetings { events, primary_id } => Command::PrepareMeetings {
+            events: events.clone(),
+            primary_id: primary_id.clone(),
+        },
         AppEvent::RunRoutine(kind) => Command::RunRoutine(*kind),
         AppEvent::RunRetentionNow => Command::RunRetentionNow,
         AppEvent::RestartMemoryCapture => Command::RestartMemoryCapture,
@@ -355,8 +359,8 @@ fn apply(data: &mut AppData, event: EngineEvent, cx: &mut Context<AppData>) {
                 data.show_message(text, cx);
             }
         }
-        EngineEvent::MeetingDetected { app_name, title } => {
-            cx.emit(AppEvent::MeetingDetected { app_name, title });
+        EngineEvent::MeetingDetected { call_id, title } => {
+            cx.emit(AppEvent::MeetingDetected { call_id, title });
         }
         EngineEvent::Autocomplete(update) => crate::autocomplete::engine_update(update, cx),
         EngineEvent::LivePreview(preview) => data.live_preview = preview,
@@ -395,7 +399,8 @@ fn apply(data: &mut AppData, event: EngineEvent, cx: &mut Context<AppData>) {
         EngineEvent::AgentNotes(status) => data.agent_notes = status,
         EngineEvent::RecentDictations(entries) => data.recent_dictations = entries,
         EngineEvent::MeetingPreparation(preparation) => {
-            data.meeting_preparation = Some(preparation)
+            data.meeting_preparations
+                .insert(preparation.event_id.clone(), preparation);
         }
         EngineEvent::FollowUp(update) => {
             data.follow_up = Some(match update {

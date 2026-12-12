@@ -192,6 +192,28 @@ enum ModelStackPreset: String, CaseIterable, Identifiable {
     static func matching(_ settings: AppSettings) -> Self? {
         allCases.first { $0.patch.matches(settings) }
     }
+
+    static let minimumRecommendedMemoryBytes: UInt64 = 16 * 1_073_741_824
+
+    static func defaultPreset(
+        for capability: HardwareCapability = HardwareCapabilityProbe.current()
+    ) -> Self {
+        guard capability.physicalMemoryBytes >= minimumRecommendedMemoryBytes else {
+            return .lightweight
+        }
+        let preset = ModelStackPreset.recommended
+        let componentBytes = [preset.mainModelID, preset.autocompleteModelID]
+            .compactMap { ModelCatalog.entry(id: $0)?.sizeBytes }
+            + [preset.transcription.estimatedMemoryBytes]
+        let peakConcurrentBytes = componentBytes.sorted().suffix(2).reduce(Int64(0), +)
+        if ModelFit.evaluate(
+            modelSizeGB: Double(peakConcurrentBytes) / 1_073_741_824,
+            capability: capability
+        ) == .comfortable {
+            return .recommended
+        }
+        return .lightweight
+    }
 }
 
 enum ModelSettingsPresentation {
@@ -296,6 +318,7 @@ enum ModelSettingsPresentation {
         case .qwenASR17BLokalBotV3, .qwenASR17B: 2_520_000_000
         case .qwenASR06BLokalBotV1, .qwenASR06B: 1_020_000_000
         case .parakeetUltra: 630_000_000
+        case .cohere2Nano: 529_794_507
         case .parakeetV2, .parakeetV3: 600_000_000
         case .whisperLarge: 1_600_000_000
         case .graniteSpeech:
@@ -315,8 +338,8 @@ enum ModelSettingsPresentation {
     }
 
     static func memoryNeed(_ entry: ModelCatalog.Entry) -> String? {
-        guard entry.sizeGB.isFinite, entry.sizeGB > 0 else { return nil }
-        let bytes = entry.sizeGB * 1.3 * 1_000_000_000
+        guard entry.memorySizeGB.isFinite, entry.memorySizeGB > 0 else { return nil }
+        let bytes = entry.memorySizeGB * 1.3 * 1_000_000_000
         guard bytes < Double(Int64.max) else { return nil }
         return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }

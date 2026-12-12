@@ -96,6 +96,7 @@ set_action_status(meeting_id, action_id, status: string)   // queues an action.s
 
 // recordings (see below)
 begin_recording(title: string?) -> RecordingInfo      // the row and where the recorder writes; needs a paired Mac
+begin_recording_at(title: string?, started_at: string?) -> RecordingInfo  // same, preserving an explicit ISO-8601 start time when migrating unpaired recordings
 finish_recording(id, duration_seconds: f64) -> RecordingInfo  // ready to send; an empty file removes it and fails with InvalidInput
 recover_recordings() -> u32                           // at launch, never while recording: keeps what a dead app wrote; returns how many
 discard_recording(id)                                 // deletes the row and the file, whatever its state

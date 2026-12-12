@@ -363,12 +363,22 @@ fn read_mode_approves_reads_but_shows_changes_and_shell() {
 fn approval_mode_survives_close_and_applies_to_new_tasks() {
     let mut h = Harness::new();
     h.start();
-    h.session.set_approval_mode(ApprovalMode::FullAccess);
+    h.session
+        .set_approval_mode(ApprovalMode::ApproveReadsAndEdits);
     h.session.shutdown();
+    assert_eq!(
+        h.session.approval_mode(),
+        ApprovalMode::ApproveReadsAndEdits
+    );
+    assert_eq!(
+        h.another_session().approval_mode(),
+        ApprovalMode::ApproveReadsAndEdits
+    );
+    h.session.set_approval_mode(ApprovalMode::FullAccess);
     assert_eq!(h.session.approval_mode(), ApprovalMode::FullAccess);
     assert_eq!(
         h.another_session().approval_mode(),
-        ApprovalMode::FullAccess
+        ApprovalMode::AskBeforeChanges
     );
     h.session.set_approval_mode(ApprovalMode::AskBeforeChanges);
     assert_eq!(
@@ -678,6 +688,7 @@ fn the_level_file_says_whether_the_template_takes_an_effort() {
         file["effortTemplate"].as_bool().unwrap()
     };
     assert!(effort_template("inkling-2-mini"));
+    assert!(!effort_template("qwen4-35b-a3b"));
     assert!(!effort_template("qwen3.6-35b-a3b"));
 }
 

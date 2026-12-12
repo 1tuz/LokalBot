@@ -25,7 +25,7 @@ settings:
 packages:
   FluidAudio:
     url: https://github.com/FluidInference/FluidAudio
-    exactVersion: 0.18.3   # offline diarizer keeps exclusive segments explicitly (0.18.2 default changed)
+    exactVersion: 0.18.6   # Cohere Transcribe 2 / 2 Nano CoreML, vDSP mel, IOSurface drain fix; offline diarizer keeps exclusive segments explicitly
   WhisperKit:
     url: https://github.com/argmaxinc/WhisperKit
     exactVersion: 1.1.1   # crash and model-download cancellation fixes
@@ -54,6 +54,8 @@ packages:
   # `xcodegen generate` and the first build (DEVELOPMENT.md, every workflow).
   LokalBotSync:
     path: Vendor/lokalbot-sync
+  LokalBotInferFFI:
+    path: Vendor/lokalbot-infer
   # Reads Codex's compressed session logs (`*.jsonl.zst`) for the timeline.
   # macOS ships no zstd decoder: the system libarchive hands zstd to an
   # external `zstd` program.
@@ -131,6 +133,11 @@ targetTemplates:
           copyFiles:
             destination: resources
             subpath: Legal
+      - path: Vendor/lokalbot-infer/bin/lokalbot-inferd
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Helpers
     dependencies:
       - package: FluidAudio
       - package: WhisperKit
@@ -147,6 +154,8 @@ targetTemplates:
         product: DigUpKit
       - package: LokalBotSync
         product: LokalBotSync
+      - package: LokalBotInferFFI
+        product: LokalBotInferFFI
       - package: zstd
         product: libzstd
       # Embed the self-contained CLI into Contents/Helpers/ and code-sign it
@@ -171,6 +180,9 @@ targetTemplates:
       - name: Build lokalbot-sync
         script: "\"$PROJECT_DIR/Scripts/build/build-sync-xcframework.sh\""
         basedOnDependencyAnalysis: false
+      - name: Build lokalbot-infer
+        script: "\"$PROJECT_DIR/Scripts/build/build-infer-xcframework.sh\""
+        basedOnDependencyAnalysis: false
     postBuildScripts:
       - name: Sign bundled native runtimes
         script: "\"$PROJECT_DIR/Scripts/build/sign-bundled-native-code.sh\""
@@ -189,8 +201,8 @@ targetTemplates:
         CFBundleDisplayName: LokalBot
         CFBundleDevelopmentRegion: en
         CFBundleIconFile: AppIcon
-        CFBundleShortVersionString: "0.14.0"
-        CFBundleVersion: "70"
+        CFBundleShortVersionString: "0.15.2"
+        CFBundleVersion: "75"
         NSMicrophoneUsageDescription: >-
           LokalBot records your side of meetings from the microphone.
           Audio stays on this Mac unless you approve a transcription server;
