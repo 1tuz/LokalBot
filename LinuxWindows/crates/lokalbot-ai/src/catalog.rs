@@ -89,7 +89,8 @@ impl ModelEntry {
     }
 }
 
-pub const COMPACT_FALLBACK_ID: &str = "qwen3.5-0.8b";
+pub const PREVIOUS_COMPACT_FALLBACK_ID: &str = "qwen3.5-0.8b";
+pub const COMPACT_FALLBACK_ID: &str = "qwen3.5-2b-lokalbot-v4";
 pub const PREVIOUS_DEFAULT_THINK_ID: &str = "qwen3.5-4b";
 pub const DEFAULT_THINK_ID: &str = "qwen3.5-4b-lokalbot-v4";
 pub const RECOMMENDED_SUMMARIZATION_ID: &str = "qwen4-35b-a3b";
@@ -140,7 +141,7 @@ const fn text(
     }
 }
 
-static CATALOG: [ModelEntry; 20] = [
+static CATALOG: [ModelEntry; 21] = [
     ModelEntry {
         license: Some("Apache 2.0"),
         default_thinking_off: true,
@@ -158,19 +159,23 @@ static CATALOG: [ModelEntry; 20] = [
             false,
         )
     },
-    text(
-        COMPACT_FALLBACK_ID,
-        "Qwen3.5 0.8B",
-        "unsloth/Qwen3.5-0.8B-GGUF",
-        "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
-        "Qwen3.5-0.8B-Q4_K_M.gguf",
-        "Q4_K_M",
-        532_517_120,
-        "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
-        "Tiny downloadable fallback for short meetings and 8 GB PCs.",
-        true,
-        false,
-    ),
+    ModelEntry {
+        license: Some("Apache 2.0"),
+        default_thinking_off: true,
+        ..text(
+            COMPACT_FALLBACK_ID,
+            "Qwen3.5 2B (LokalBot v4)",
+            "stevyhacker/Qwen3.5-2B-LokalBot-GGUF",
+            "4efd3b4d7fa1ac2cfea6b5e5bcbfec7d5ae87959",
+            "Qwen3.5-2B-LokalBot-v4-Q4_K_M.gguf",
+            "Q4_K_M",
+            1_285_208_032,
+            "034cc622fa591ed3244a32443c0f7800e938c3d3c46b82a49e968d3e188157e2",
+            "Lightweight Think model fine-tuned for LokalBot notes, memory, and Ask. 8 GB RAM.",
+            true,
+            false,
+        )
+    },
     text(
         "gemma4-12b",
         "Gemma 4 12B",
@@ -305,6 +310,23 @@ static CATALOG: [ModelEntry; 20] = [
             16_817_244_384,
             "5ed60d0af4650a854b1755bd392f9aef4872643dc25a254bc68043fa638392a0",
             "Legacy dense summary option. Best on 32 GB+ RAM.",
+            true,
+            false,
+        )
+    },
+    ModelEntry {
+        legacy: true,
+        default_thinking_off: true,
+        ..text(
+            PREVIOUS_COMPACT_FALLBACK_ID,
+            "Qwen3.5 0.8B",
+            "unsloth/Qwen3.5-0.8B-GGUF",
+            "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+            "Qwen3.5-0.8B-Q4_K_M.gguf",
+            "Q4_K_M",
+            532_517_120,
+            "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+            "Previous tiny lightweight fallback for short meetings and 8 GB PCs.",
             true,
             false,
         )
@@ -659,7 +681,8 @@ pub fn adopt_default_autocomplete(settings: &mut lokalbot_core::Settings) -> boo
     settings.autocomplete_default_adopted = true;
     let unused_default = settings.cotyping_built_in_model_id == LIGHTWEIGHT_AUTOCOMPLETE_ID
         && !settings.cotyping_enabled
-        && settings.built_in_model_id != COMPACT_FALLBACK_ID;
+        && settings.built_in_model_id != COMPACT_FALLBACK_ID
+        && settings.built_in_model_id != PREVIOUS_COMPACT_FALLBACK_ID;
     if unused_default {
         settings.cotyping_built_in_model_id = QUALITY_AUTOCOMPLETE_ID.to_string();
     }
@@ -765,9 +788,21 @@ pub fn verify_downloaded(paths: &LibraryPaths, entry: &ModelEntry) -> anyhow::Re
     Ok(true)
 }
 
+pub fn has_any_local_files(paths: &LibraryPaths, entry: &ModelEntry) -> bool {
+    entry
+        .download_specs(paths)
+        .iter()
+        .any(|spec| spec.dest.exists() || download::with_suffix(&spec.dest, ".part").exists())
+}
+
 pub fn delete_model(paths: &LibraryPaths, entry: &ModelEntry) -> std::io::Result<()> {
     for spec in entry.download_specs(paths) {
-        for file in [spec.dest.clone(), download::sidecar_path(&spec.dest)] {
+        for file in [
+            spec.dest.clone(),
+            download::sidecar_path(&spec.dest),
+            download::with_suffix(&spec.dest, ".part"),
+            download::with_suffix(&spec.dest, ".part.json"),
+        ] {
             match std::fs::remove_file(&file) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
                 _ => {}
@@ -941,9 +976,17 @@ impl DefaultModelUpgradeOffer {
             }
         }
 
-        if settings.summarizer_backend == SummarizerBackend::BuiltIn
-            && settings.built_in_model_id == PREVIOUS_DEFAULT_THINK_ID
-            && let Some(next_think) = entry(DEFAULT_THINK_ID)
+        let think_upgrade_id = if settings.summarizer_backend == SummarizerBackend::BuiltIn {
+            match settings.built_in_model_id.as_str() {
+                PREVIOUS_DEFAULT_THINK_ID => Some(DEFAULT_THINK_ID),
+                PREVIOUS_COMPACT_FALLBACK_ID => Some(COMPACT_FALLBACK_ID),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(next_id) = think_upgrade_id
+            && let Some(next_think) = entry(next_id)
         {
             let token = format!("think:{}", next_think.id);
             if !dismissed.contains(&token) {
@@ -1154,7 +1197,7 @@ mod tests {
             think,
             vec![
                 "qwen3.5-4b-lokalbot-v4",
-                "qwen3.5-0.8b",
+                "qwen3.5-2b-lokalbot-v4",
                 "gemma4-12b",
                 "qwen4-35b-a3b",
                 "inkling-2-mini",
@@ -1167,6 +1210,7 @@ mod tests {
         );
         for excluded in [
             DEFAULT_THINK_ID,
+            COMPACT_FALLBACK_ID,
             "qwen3.5-0.8b",
             "qwen3.5-4b",
             "qwen3.5-2b",
@@ -1400,6 +1444,21 @@ mod tests {
             DefaultModelUpgradeOffer::current(&stock_17b, &[DEFAULT_TRANSCRIBE_ID.to_string()])
                 .unwrap();
         assert_eq!(already.total_download_bytes(), 0);
+
+        let compact_think = lokalbot_core::Settings {
+            built_in_model_id: PREVIOUS_COMPACT_FALLBACK_ID.into(),
+            ..Default::default()
+        };
+        let offer_compact = DefaultModelUpgradeOffer::current(&compact_think, &[]).unwrap();
+        assert_eq!(offer_compact.think_target(), Some(COMPACT_FALLBACK_ID));
+        assert_eq!(
+            offer_compact.total_download_bytes(),
+            entry(COMPACT_FALLBACK_ID).unwrap().size_bytes
+        );
+        let compact_already =
+            DefaultModelUpgradeOffer::current(&compact_think, &[COMPACT_FALLBACK_ID.to_string()])
+                .unwrap();
+        assert_eq!(compact_already.total_download_bytes(), 0);
     }
 
     #[test]
@@ -1467,5 +1526,34 @@ mod tests {
         assert!(!is_downloaded(&paths, &entry));
         delete_model(&paths, &entry).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn delete_model_removes_partial_shards_and_resume_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LibraryPaths::new(dir.path());
+        let entry = entry(RECOMMENDED_SUMMARIZATION_ID).unwrap();
+        let specs = entry.download_specs(&paths);
+        assert!(specs.len() >= 3);
+        std::fs::create_dir_all(paths.models_dir()).unwrap();
+
+        let first = &specs[0].dest;
+        let second_part = download::with_suffix(&specs[1].dest, ".part");
+        let second_manifest = download::with_suffix(&specs[1].dest, ".part.json");
+        std::fs::write(first, b"GGUFxxxx").unwrap();
+        download::write_sidecar(first, &"a".repeat(64)).unwrap();
+        std::fs::write(&second_part, b"partial").unwrap();
+        std::fs::write(&second_manifest, b"{}").unwrap();
+
+        assert!(!is_downloaded(&paths, entry));
+        assert!(has_any_local_files(&paths, entry));
+
+        delete_model(&paths, entry).unwrap();
+
+        assert!(!first.exists());
+        assert!(!download::sidecar_path(first).exists());
+        assert!(!second_part.exists());
+        assert!(!second_manifest.exists());
+        assert!(!has_any_local_files(&paths, entry));
     }
 }

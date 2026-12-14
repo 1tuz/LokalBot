@@ -51,6 +51,18 @@ SwiftUI's `.frame(minHeight:)` reports `minHeight` as the view's minimum height 
 
 Where: `LokalBot/Views/Window/MenuBarRows.swift` (`MenuBarRowChrome`, `MenuBarSwitchRow`), `LokalBot/Views/Window/MenuBarView.swift` (`MenuBarPanel`), `LokalBotTests/Views/Window/MenuBarRowLayoutTests.swift` (`MenuBarRowLayoutTests`).
 
+### Dock policy caches `menuBarOnly` instead of decoding settings on every window event
+
+`NSWindow.didBecomeKeyNotification` and `NSWindow.willCloseNotification` call `DockPolicy.sync()` on the main thread. Decoding the full `AppSettings` JSON blob from `UserDefaults` on every focus or close event burned main-thread work. `DockPolicy` reads `AppDelegate.appState?.settings.menuBarOnly` directly once `AppState` exists, caches the decoded boolean during early launch or standalone calls, updates on `SettingsStore` changes, and invalidates the cache on `AppSettings.save` to standard defaults.
+
+Where: `LokalBot/AppLifecycle.swift` (`DockPolicy`), `LokalBot/Services/App/SettingsStore.swift` (`SettingsStore`), `LokalBot/Models/Settings/AppSettings.swift` (`AppSettings.save`), `LokalBotTests/AppDelegateLifecycleTests.swift`.
+
+### Quit stops only instantiated services and cancels tracked tasks
+
+`AppState.prepareForTermination()` runs inside the 10-second `TerminationDeadline` budget. Touching `lazy var` services unconditionally during quit instantiated subsystems that were never used during the session (SQLite stores, schedulers, hotkeys, and coordinators) just to call `stop()`. Lazy services stopped on quit now use explicit optional backing storage via `cached(_:make:)` so quit stops only what was created, and `AppDelegate.applicationShouldTerminate` checks `prepareRecordingForTermination()` without constructing `RecordingController`. Tracked long-running tasks (`libraryLoadTask`, `outcomeRefreshTask`, `meetingRadarFinishTask`, `modelChecksRefreshTask`, `completionHintTask`, `recordingImportTask`, `speakerVoiceLearning`, `searchIndexEnqueueTask`, `notesEmbeddingDebounce`, embedding tasks, and `agentInstaller`) are cancelled on quit. One task drains recording imports in order so quit can cancel the active import and discard queued work. A timed-out or stopped companion bridge leaves phone edits unacknowledged so the phone retries on the next sync. Only a completed decision can remove a queued edit.
+
+Where: `LokalBot/AppState.swift` (`AppState.prepareForTermination`, `AppState.prepareRecordingForTermination`), `LokalBot/AppLifecycle.swift` (`AppDelegate.applicationShouldTerminate`), `LokalBotTests/AppStateFanOutTests.swift`.
+
 ## Redraws and observation
 
 ### Published state is assigned only when it changes
@@ -71,11 +83,59 @@ Where: `LokalBot/AppState.swift` (`AppState.init`).
 
 Where: `LokalBot/Support/AppSceneState.swift` (`AppSceneState`).
 
+### Settings status uses an `@Observable` model instead of a `Color.clear` bridge view
+
+`SettingsView` previously attached a `Color.clear` `SettingsStatusObserver` view holding nine `@ObservedObject` references that recomputed `SettingsStatus` during `body` and pushed updates back through `@Binding` in `onChange`, triggering a second render pass and wrapping `AppUpdateManager.shared` and `PermissionManager.shared` in `@StateObject`. `SettingsStatusModel` (`@Observable`) now subscribes directly to the nine sources via Combine, coalesces updates onto one main-queue turn, updates `DownloadTimeEstimator` in the same pass, and writes `status` only when the value changes. `SettingsView` observes the two singletons with `@ObservedObject`.
+
+Where: `LokalBot/Views/Settings/SettingsPageHeader.swift` (`SettingsStatusModel`), `LokalBot/Views/Settings/SettingsView.swift` (`SettingsView`), `LokalBotTests/Models/Settings/SettingsStatusTests.swift`.
+
+### Incremental migration plan from `AppState` (`ObservableObject`) to `@Observable` and Swift 6
+
+Migrating the 3,500-line `AppState` and all SwiftUI views to `@Observable` and Swift 6 in one change carries too much regression risk. Move in four small stages:
+
+1. Convert leaf view models and status aggregators to `@Observable` first, following `SettingsStatusModel`: `AppSceneState`, `PowerSourceMonitor`, `AppUpdateManager`, `PermissionManager`, `ResourceMonitorViewModel`, `ModelCheckController`, `AgentRuntimeInstaller`, and `RecallWorkspace`. Replace any remaining `@StateObject` wrappers around shared singletons with `@ObservedObject` before converting each type.
+2. Extract the highest-churn UI state out of `AppState` into small `@Observable` stores passed through `.environment(...)`:
+   - `NavigationState`: `navSection`, `settingsTab`, `focusedSettingID`, `selectedMeetingIDs`, `actionSelection`, `selectedPersonID`, `selectedProjectID`, `meetingWorkspaceTabs`, `presentedMeetingSearchID`, `meetingPageSearchRequestRevision`, `evidenceMeetingID`, `evidenceReturnSection`, `askMode`, `askDateScope`, `quickRecallOpenedFromMainWindow`.
+   - `WorkspaceStatusState`: `lastError`, `textRecognitionStalled`, `micRecoveryNeeded`, `dayMemoryPaused`, `importingRecordings`, `embeddingBackfill`, `libraryReady`.
+   - `LibraryStore`: `meetings`, `latestDreamReport`, `dreamMemory`, `actionCompletionHints`, `followUpDraftMeeting`, `followThroughSession`.
+3. Convert the forwarded service controllers (`RecordingController`, `ProcessingPipeline`, `DictationCoordinator`, `OutcomeIndex`, `AudioSourceMonitor`, `EventKitCalendarEventProvider`, `ModelRoles`, `NavigationHandoff`) to `@Observable` and have views observe them directly, then remove the `objectWillChange.sink` forwarders in `AppState.init`.
+4. Move `SettingsStore` behind `@Observable` (or scoped settings slices so changing one preference stops invalidating unrelated pages), replace remaining `@unchecked Sendable` semaphore bridges with structured concurrency or dedicated queues, turn on `-strict-concurrency=targeted` and then `complete`, and switch the app target to Swift 6 mode last.
+
 ### Settings reads health data outside drawing
 
-The Windows and Linux Settings page redraws on every engine event, several times a second while recording, so what it shows from the database is read in `refresh_health`, not while drawing.
+The Windows and Linux Settings page keeps database reads in `refresh_health` rather than running them while drawing.
 
 Where: `LinuxWindows/crates/lokalbot-app/src/pages/settings/health.rs` (`SettingsPage::refresh_health`).
+
+### Windows and Linux bridge events coalesce per frame and notify only on change
+
+Engine events enter `EventInbox`, which collapses consecutive high-frequency updates in place (audio levels while preserving `last_recovery`, dictation listening ticks, Ask stream progress, download byte progress, repeated `LibraryChanged`, and full-snapshot status events) while preserving lifecycle boundaries and `Models`/`ScreenText` ordering. The GPUI task flushes immediately when idle and caps bursts to one `AppData` update per 16 ms frame, notifying `AppData` at most once per batch and only when an `AppData` field actually changed.
+
+Where: `LinuxWindows/crates/lokalbot-app/src/bridge.rs` (`EventInbox`, `apply_batch`).
+
+### Windows and Linux settings writes are serialized, latest-wins, and skipped when unchanged
+
+`SettingsWriter` serializes `settings.json` persistence through a single pending slot so rapid toggles or slider drags cannot spawn racing background writes where an older snapshot overwrites a newer one. Identical serialized snapshots are skipped. A failed save stays pending until a newer edit replaces it or a retry succeeds. On exit, `quit.rs` waits for an in-flight save and retries a pending failure once within the same two-second budget. `SettingsPage::on_data_changed` gates form syncing on `settings_revision` and redraws on `settings_ui_revision`, avoiding full `Settings` clones and redraws when unrelated `AppData` fields change.
+
+Where: `LinuxWindows/crates/lokalbot-app/src/state.rs` (`SettingsWriter`), `LinuxWindows/crates/lokalbot-app/src/pages/settings/mod.rs` (`SettingsPage::on_data_changed`), `LinuxWindows/crates/lokalbot-app/src/quit.rs` (`finish_recording_on_exit`).
+
+### Hot streaming fields live in their own GPUI entities, and the dictation HUD is event-driven
+
+The four highest-frequency engine streams live in dedicated entities held by `AppData`: `RecordingMeters` (5 Hz audio levels and elapsed seconds, observed by `TodayPage`, `MeetingsPage`, and `Workspace` at 1 Hz for the sidebar timer), `DictationLive` (12.5 Hz dictation level, elapsed timer, and live transcript, observed by `Hud` with coarse `DictationPhase` kept on `AppData`), `AskStreamState` (token streaming, observed by `AskPage` and Quick Recall), and `LivePreview` (live recording transcript chunks, observed by `MeetingsPage`). Because `Hud` observes `DictationLive` directly and gates on `settings_revision`, it no longer runs a 12.5 Hz polling timer.
+
+Where: `LinuxWindows/crates/lokalbot-app/src/state.rs` (`RecordingMeters`, `DictationLive`, `DictationPhase`, `AskStreamState`), `LinuxWindows/crates/lokalbot-app/src/hud.rs` (`Hud`).
+
+### Plan for splitting `AppData` further on Windows and Linux
+
+Splitting out the four hottest streaming entities removes per-frame broadcast storms without rewriting every page. The remaining `AppData` fields can be split incrementally into five domain entities:
+
+1. `NavigationState` (`section`, `settings_category`, `settings_window_open`, `settings_focus`, `meeting_focus`, `timeline_focus`, `person_focus`, `project_focus`, `evidence_return`, `ask_request`, `agent_request`, `meeting_find_requested`, `follow_up_request`, `ask_screen`, `ask_screens`, `ask_sources`, `ask_open_conversation`, `attached_asks`, `toast`) so window routing and toasts stop waking background-data pages.
+2. `SettingsState` (`settings`, `settings_writer`, `inference_label`, `remote_hosts`, `privacy`, `audio_inputs`, `access`, `shortcut_recording`, `dictation_shortcut_inactive`) so `SettingsPage`, `Desktop` shortcuts, and `AgentModel` observe settings directly without revision counters.
+3. `LibraryState` (`library`, `meetings`, `meetings_loaded`, `revision`, `open_action_count`, `importing`, `processing`, `digest_running`, `project_notes_running`, `follow_up`, `meeting_preparations`, `calendar`) for workspace pages (`Today`, `Meetings`, `Actions`, `Timeline`, `People`, `Projects`, `Ask`).
+4. `ModelDownloadState` (`models`, `downloads`, `cancelled_downloads`, `model_checks`, `connection_check`, `sample_setup`, `speech`) so model download progress only wakes Settings, Onboarding, and Meetings.
+5. `BackgroundServicesState` (`background`, `day_memory_paused`, `screen`, `files`, `agent_notes`, `dream`, `routines`, `retention`, `companion`, `pairing_prompt`, `recent_dictations`, `last_dictation`, `last_dictation_details`, `selection_actions`, `recording`, `recording_statuses`, `capture_warnings`, `last_audio_recovery`) for infrequent background status panels and tray/status readouts.
+
+Where: `LinuxWindows/crates/lokalbot-app/src/state.rs` (`AppData`).
 
 ## Window sizes and split panes on macOS 26
 
@@ -221,4 +281,4 @@ Where: `LokalBot/Models/Timeline/TimelineDayList.swift` (`TimelineListClock`).
 
 - A menu-bar-only launch must show no window and closing the window must not quit; changes to the launch path have to keep window restoration off before SwiftUI starts and the eviction backstop in place.
 - Changing the main window's split structure needs checking on macOS 26 for minimum sizes, pane widths and right-to-left layouts; `MainWindowMinimumSizeTests`, `SplitPaneBesideSidebarTests` and `SplitStructureDirectionTests` cover the known failures.
-- Observation is expensive: assign `@Published` values only on change, keep fast ticks off `AppState`, give the App scene its values through `AppSceneState`, and on Windows and Linux keep database reads out of drawing.
+- Observation is expensive: assign `@Published` values only on change, keep fast ticks off `AppState`, give the App scene its values through `AppSceneState`, and on Windows and Linux coalesce engine events per frame, keep streaming state in dedicated entities, serialize settings writes, and keep database reads out of drawing.

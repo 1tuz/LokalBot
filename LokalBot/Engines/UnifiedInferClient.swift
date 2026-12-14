@@ -27,12 +27,15 @@ enum UnifiedInferMode {
 
     static func isUnifiedEnabled(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        settingEnabled: Bool = AppSettings.load().unifiedInferenceEnabled
+        settingEnabled: @autoclosure () -> Bool = AppSettings.load().unifiedInferenceEnabled
     ) -> Bool {
         if isLegacyForced(environment: environment) {
             return false
         }
-        return isTruthy(environment[unifiedEnvVar]) || settingEnabled
+        if isTruthy(environment[unifiedEnvVar]) {
+            return true
+        }
+        return settingEnabled()
     }
 
     static func findInferdBinary(
@@ -53,6 +56,14 @@ enum UnifiedInferMode {
         }
         return nil
     }
+
+    static let bundledRuntimeAvailable: Bool = {
+        guard findInferdBinary() != nil,
+              let directory = Bundle.main.resourceURL?.appendingPathComponent("llama-cpp") else { return false }
+        return ["llama-server", "libllama.dylib"].allSatisfy {
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+        }
+    }()
 
     static func cliRoleName(for role: LlamaServerRole?) -> String? {
         switch role {
@@ -75,14 +86,14 @@ enum UnifiedInferMode {
         projectorURL: URL?,
         port: Int,
         contextTokens: Int,
-        authenticationToken: String,
+        authenticationTokenFileURL: URL,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        settingEnabled: Bool = AppSettings.load().unifiedInferenceEnabled,
+        settingEnabled: @autoclosure () -> Bool = AppSettings.load().unifiedInferenceEnabled,
         bundleHelpersURL: URL? = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers"),
         supportDirectory: URL = AppDirectories.localServerSupport
     ) -> UnifiedInferLaunchPlan? {
-        guard isUnifiedEnabled(environment: environment, settingEnabled: settingEnabled),
+        guard isUnifiedEnabled(environment: environment, settingEnabled: settingEnabled()),
               let roleArg = cliRoleName(for: role),
               projectorURL == nil,
               let inferd = findInferdBinary(
@@ -112,18 +123,25 @@ enum UnifiedInferMode {
             "--role", roleArg,
             "--context-tokens", String(max(512, contextTokens)),
             "--ram-mib", String(ramMiB),
-            "--token", authenticationToken,
+            "--token-file", authenticationTokenFileURL.path,
         ]
         var dyldPath = libDir.path
         if let existing = environment["DYLD_LIBRARY_PATH"], !existing.isEmpty {
             dyldPath += ":" + existing
         }
+        var additions = ["DYLD_LIBRARY_PATH": dyldPath]
+        #if arch(arm64)
+        if role == .cotyping {
+            additions["LLAMA_KV_ROWS_DISABLE"] = "1"
+        }
+        #endif
         return UnifiedInferLaunchPlan(
             executableURL: inferd,
             arguments: arguments,
-            environmentAdditions: ["DYLD_LIBRARY_PATH": dyldPath],
+            environmentAdditions: additions,
             markerURL: markerURL,
-            socketURL: socketURL
+            socketURL: socketURL,
+            tokenFileURL: authenticationTokenFileURL
         )
     }
 }
@@ -134,6 +152,7 @@ struct UnifiedInferLaunchPlan: Equatable, Sendable {
     let environmentAdditions: [String: String]
     let markerURL: URL
     let socketURL: URL
+    let tokenFileURL: URL
 }
 
 struct UnifiedDaemonMarker: Codable, Equatable, Sendable {

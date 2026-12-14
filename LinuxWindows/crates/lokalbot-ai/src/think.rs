@@ -36,6 +36,21 @@ pub enum TaskReasoning {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalPromptPrefix {
+    id: uuid::Uuid,
+    user_bytes: usize,
+}
+
+impl LocalPromptPrefix {
+    pub(crate) fn new(id: uuid::Uuid, context: &[String], text: &str) -> Self {
+        Self {
+            id,
+            user_bytes: context.iter().map(|block| block.len() + 2).sum::<usize>() + text.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChatRequest {
     pub system: String,
@@ -46,6 +61,7 @@ pub struct ChatRequest {
     pub reasoning: TaskReasoning,
     pub json_schema: Option<Value>,
     pub keep_truncated: bool,
+    pub(crate) local_prefix: Option<LocalPromptPrefix>,
 }
 
 impl ChatRequest {
@@ -871,8 +887,8 @@ impl ThinkClient {
             Backend::BuiltIn { runtime, entry } => {
                 for attempt in 0..2 {
                     let lease = runtime.main_server(entry)?;
-                    let body = chat_body(
-                        Dialect::LlamaServer,
+                    let body = built_in_chat_body(
+                        lease.unified,
                         entry.id,
                         request,
                         self.request_reasoning(request),
@@ -972,8 +988,8 @@ impl ThinkClient {
         match &self.inner.backend {
             Backend::BuiltIn { runtime, entry } => {
                 let lease = runtime.main_server(entry)?;
-                let body = chat_body(
-                    Dialect::LlamaServer,
+                let body = built_in_chat_body(
+                    lease.unified,
                     entry.id,
                     request,
                     self.request_reasoning(request),
@@ -1267,7 +1283,11 @@ impl ReasoningSupport {
             | "gemma4-12b"
             | "lfm2.5-1.2b-instruct"
             | "granite-4.1-3b" => Self::new(&adjustable, Some(Off)),
-            id if id.starts_with("qwen3.5-4b-lokalbot-v") => Self::new(&adjustable, Some(Off)),
+            id if id.starts_with("qwen3.5-4b-lokalbot-v")
+                || id.starts_with("qwen3.5-2b-lokalbot-v") =>
+            {
+                Self::new(&adjustable, Some(Off))
+            }
             _ => Self::new(&adjustable, None),
         }
     }
@@ -1539,6 +1559,26 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || name.starts_with("o4")
         || name.starts_with("gpt-5")
         || name.starts_with("gpt-6")
+}
+
+fn built_in_chat_body(
+    unified: bool,
+    model: &str,
+    request: &ChatRequest,
+    reasoning: RequestReasoning,
+    overrides: &[(&str, f64)],
+) -> Value {
+    let mut body = chat_body(Dialect::LlamaServer, model, request, reasoning, overrides);
+    if unified
+        && let Some(prefix) = request.local_prefix
+        && prefix.user_bytes > 0
+        && let Some(user) = body["messages"][1]["content"].as_str()
+        && user.is_char_boundary(prefix.user_bytes)
+    {
+        body["x_lokalbot_prefix_key"] = json!(prefix.id);
+        body["x_lokalbot_user_prefix_bytes"] = json!(prefix.user_bytes);
+    }
+    body
 }
 
 pub(crate) fn chat_body(
@@ -2706,6 +2746,38 @@ mod tests {
     }
 
     #[test]
+    fn only_the_unified_builtin_server_gets_a_user_prefix() {
+        let id = uuid::Uuid::new_v4();
+        let mut request =
+            ChatRequest::new("Instructions", "東京\n\nContinue").context(vec!["Željka".into()]);
+        request.local_prefix = Some(LocalPromptPrefix::new(id, &request.context, "東京"));
+        let reasoning = RequestReasoning::default();
+        let unified = built_in_chat_body(true, "qwen", &request, reasoning, &[]);
+        assert_eq!(unified["x_lokalbot_prefix_key"], id.to_string());
+        assert_eq!(
+            unified["x_lokalbot_user_prefix_bytes"],
+            "Željka\n\n東京".len()
+        );
+        assert!(unified.get("x_lokalbot_prefix_bytes").is_none());
+        let legacy = built_in_chat_body(false, "qwen", &request, reasoning, &[]);
+        for dialect in [
+            Dialect::LlamaServer,
+            Dialect::OpenAi,
+            Dialect::OpenRouter,
+            Dialect::Generic,
+        ] {
+            let body = chat_body(dialect, "qwen", &request, reasoning, &[]);
+            assert!(body.get("x_lokalbot_prefix_key").is_none());
+            assert!(body.get("x_lokalbot_user_prefix_bytes").is_none());
+            assert_eq!(body["messages"], unified["messages"]);
+        }
+        assert_eq!(
+            legacy,
+            chat_body(Dialect::LlamaServer, "qwen", &request, reasoning, &[])
+        );
+    }
+
+    #[test]
     fn llama_server_requests_carry_token_budget_and_sorted_schema() {
         let server = llama_stub(|_| chat_reply("<think>hidden</think>{\"answer\": 42}", "stop"));
         let client = ThinkClient::llama_server(&server.url("/v1"), "secret-token", "qwen3.5-4b");
@@ -2887,6 +2959,7 @@ mod tests {
             "qwen3.5-0.8b",
             "granite-4.1-3b",
             "qwen3.5-4b-lokalbot-v4",
+            "qwen3.5-2b-lokalbot-v4",
         ] {
             let woken = llama_body(model, ReasoningLevel::Low, &request);
             assert_eq!(woken["thinking_budget_tokens"], 512, "{model}");
@@ -3851,14 +3924,24 @@ mod tests {
 
     #[test]
     fn tuned_lokalbot_qwen_defaults_thinking_off() {
+        for id in ["qwen3.5-4b-lokalbot-v4", "qwen3.5-2b-lokalbot-v4"] {
+            let tuned = catalog::entry(id).unwrap();
+            let support = ReasoningSupport::built_in(tuned);
+            assert_eq!(support.default_level, Some(ReasoningLevel::Off), "{id}");
+            assert_eq!(
+                ReasoningSupport::known(Dialect::LlamaServer, "http://127.0.0.1:8080/v1", id)
+                    .default_level,
+                Some(ReasoningLevel::Off),
+                "{id}"
+            );
+        }
         let v4 = catalog::entry("qwen3.5-4b-lokalbot-v4").unwrap();
         let support = ReasoningSupport::built_in(v4);
-        assert_eq!(support.default_level, Some(ReasoningLevel::Off));
         assert_eq!(
             ReasoningSupport::known(
                 Dialect::LlamaServer,
                 "http://127.0.0.1:8080/v1",
-                "qwen3.5-4b-lokalbot-v4"
+                "qwen3.5-2b-lokalbot-v5"
             )
             .default_level,
             Some(ReasoningLevel::Off)

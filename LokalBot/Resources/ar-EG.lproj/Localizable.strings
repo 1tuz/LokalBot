@@ -1230,6 +1230,8 @@
 "View all" = "اعرض الكل";
 "visible text" = "النص الظاهر";
 "Voice" = "الصوت";
+"Audio confirmation before starting" = "تأكيد الصوت قبل ما التسجيل يبدأ";
+"Shorter times can mistake notification sounds for meetings." = "لو المدة أقصر، التطبيق ممكن يفتكر أصوات الإشعارات اجتماعات بالغلط.";
 "Wait before stopping" = "الانتظار قبل الإيقاف";
 "Waiting for models" = "بانتظار النماذج";
 "wants to change LokalBot settings." = "عايز يغيّر إعدادات LokalBot.";
@@ -2667,6 +2669,7 @@
 "In single-line fields outside chat apps and code editors, Tab dismisses the suggestion and moves to the next field instead of accepting." = "في حقول السطر الواحد برّه تطبيقات الشات ومحررات الكود، مفتاح Tab بيلغي الاقتراح وينقلك للحقل اللي بعده بدل ما يقبله.";
 "Pause in Low Power Mode" = "وقف مؤقتًا في وضع توفير الطاقة";
 "Pause suggestions while Low Power Mode is on to save battery." = "وقّف الاقتراحات مؤقتًا طول ما وضع توفير الطاقة شغّال عشان توفّر البطارية.";
+"This model is text-only. Shadow Mode will no longer accept image attachments." = "الموديل ده بيدعم النص بس. بعد التغيير مش هتقدر ترفق صور في وضع الظل.";
 "New default models available" = "في نماذج افتراضية جديدة متاحة";
 "Upgrade %@ to LokalBot's new fine-tuned defaults (%@). Your current models stay active until the download finishes." = "رقّي %@ للنماذج الافتراضية الجديدة المتدرّبة لـ LokalBot (%@). النماذج الحالية هتفضل شغالة لحد ما التحميل يخلص.";
 "Switch %@ to LokalBot's new fine-tuned defaults. They are already downloaded." = "بدّل %@ للنماذج الافتراضية الجديدة المتدرّبة لـ LokalBot. هي بالفعل محمّلة.";

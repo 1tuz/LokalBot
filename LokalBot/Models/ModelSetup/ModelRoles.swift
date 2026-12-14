@@ -249,6 +249,7 @@ final class ModelRoles: ObservableObject {
         DefaultModelUpgradeOffer.DiskAvailability(
             hasLegacyAutocompleteModel: diskState.hasLegacyAutocompleteModel,
             hasDefaultThinkModel: diskState.hasDefaultThinkModel,
+            hasCompactThinkModel: diskState.hasCompactThinkModel,
             hasDefaultAutocompleteModel: diskState.hasDefaultAutocompleteModel,
             qwenASRUpgradeMissingBytes: diskState.qwenASRUpgradeMissingBytes)
     }
@@ -439,6 +440,14 @@ final class ModelRoles: ObservableObject {
 
     func deleteTranscriptionModel(_ choice: TranscriptionModelChoice) {
         if preparationTask?.id == choice.id { cancelPreparation() }
+        switch choice {
+        case .qwenASR17BLokalBotV3: Task { await QwenASREngine.accuracyLokalBotV3.shutdown() }
+        case .qwenASR17B: Task { await QwenASREngine.accuracy.shutdown() }
+        case .qwenASR06BLokalBotV1: Task { await QwenASREngine.compactLokalBotV1.shutdown() }
+        case .qwenASR06B: Task { await QwenASREngine.compact.shutdown() }
+        case .graniteSpeech, .graniteSpeech5: Task { await GraniteSpeechEngine.shared.shutdown() }
+        default: break
+        }
         do {
             try TranscriptionModelStore.delete(
                 choice,

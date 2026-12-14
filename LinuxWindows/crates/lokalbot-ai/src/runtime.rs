@@ -1479,28 +1479,105 @@ pub fn marker_path(paths: &LibraryPaths, port: u16) -> PathBuf {
     paths.root().join(format!("llama-server-{port}.json"))
 }
 
+fn launch_token_file_path(paths: &LibraryPaths, port: u16) -> PathBuf {
+    paths.root().join(format!(
+        "llama-server-{port}-{}-{}.token",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+fn token_file_owner(file_name: &str, port: u16) -> Option<u32> {
+    file_name
+        .strip_prefix(&format!("llama-server-{port}-"))?
+        .strip_suffix(".token")?
+        .split_once('-')?
+        .0
+        .parse()
+        .ok()
+}
+
+fn remove_stale_token_files(paths: &LibraryPaths, port: u16) {
+    let Ok(entries) = std::fs::read_dir(paths.root()) else {
+        return;
+    };
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(owner) = name.to_str().and_then(|name| token_file_owner(name, port)) else {
+            continue;
+        };
+        if owner != me && !process::pid_alive(owner) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct TokenFileGuard(PathBuf);
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn llama_server_args(
+    model_path: &Path,
+    port: u16,
+    context: u32,
+    flags: &[String],
+    token_file: &Path,
+    extra_args: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-m".into(),
+        model_path.to_string_lossy().into_owned(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "-c".into(),
+        context.to_string(),
+        "-ngl".into(),
+        "99".into(),
+    ];
+    if flags.iter().any(|f| f == "--jinja") || flags.is_empty() {
+        args.push("--jinja".into());
+    }
+    if flags.iter().any(|f| f == "--no-ui") {
+        args.push("--no-ui".into());
+    } else if flags.iter().any(|f| f == "--no-webui") {
+        args.push("--no-webui".into());
+    }
+    args.extend([
+        "--api-key-file".into(),
+        token_file.to_string_lossy().into_owned(),
+    ]);
+    args.extend(extra_args.iter().cloned());
+    args
+}
+
 pub fn read_marker(paths: &LibraryPaths, port: u16) -> Option<ServerMarker> {
     serde_json::from_slice(&std::fs::read(marker_path(paths, port)).ok()?).ok()
 }
 
 fn write_marker(paths: &LibraryPaths, marker: &ServerMarker) {
     let path = marker_path(paths, marker.port);
-    let Ok(bytes) = serde_json::to_vec_pretty(marker) else {
-        return;
+    let bytes = match serde_json::to_vec_pretty(marker) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::warn!(
+                "llama-server: could not encode helper marker for port {}: {err}",
+                marker.port
+            );
+            return;
+        }
     };
-    let written = lokalbot_core::library::write_atomic(&path, &bytes);
-    if written.is_err() {
+    if let Err(err) = lokalbot_core::access::write_secret_atomic(&path, &bytes) {
         log::warn!(
-            "llama-server: could not record the helper marker for port {}",
+            "llama-server: could not record helper marker for port {}: {err}",
             marker.port
         );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if written.is_ok() {
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
     }
 }
 
@@ -1635,11 +1712,39 @@ struct ServerState {
     desired: Option<(String, PathBuf, Option<PathBuf>)>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("lokalbot-inferd failed to start")]
+struct UnifiedStartupFailure;
+
+struct UnifiedFailure {
+    backend: LlamaBackend,
+    model_path: PathBuf,
+    retry_at: Instant,
+}
+
+impl UnifiedFailure {
+    const COOLDOWN: Duration = Duration::from_secs(3_600);
+
+    fn new(backend: LlamaBackend, model_path: &Path) -> Self {
+        Self {
+            backend,
+            model_path: model_path.to_owned(),
+            retry_at: Instant::now() + Self::COOLDOWN,
+        }
+    }
+
+    fn matches(&self, backend: LlamaBackend, model_path: &Path) -> bool {
+        self.backend == backend && self.model_path == model_path
+    }
+}
+
 struct ServerInner {
     role: Role,
     port: u16,
+    token: String,
     installer: Arc<Installer>,
     state: Mutex<ServerState>,
+    failed_unified: Mutex<Option<UnifiedFailure>>,
     changed: Condvar,
 }
 
@@ -1653,6 +1758,7 @@ pub struct ServerStatus {
     pub pid: Option<u32>,
     pub backend: Option<LlamaBackend>,
     pub unified: bool,
+    pub unified_fallback: bool,
 }
 
 #[derive(Clone)]
@@ -1667,6 +1773,7 @@ pub struct Lease {
     model_id: String,
     model_path: PathBuf,
     backend: LlamaBackend,
+    pub(crate) unified: bool,
     held_open: bool,
 }
 
@@ -1719,6 +1826,9 @@ impl Lease {
             self.server.role.label()
         );
         let phase = std::mem::replace(&mut state.phase, Phase::Stopped);
+        if let Phase::Running(running) = &phase {
+            self.server.note_unexpected_stop(running);
+        }
         drop(state);
         if let Phase::Running(running) = phase {
             self.server.stop_running(*running);
@@ -1828,6 +1938,34 @@ impl LlamaServer {
         self.inner.changed.notify_all();
     }
 
+    pub fn stop_if_loaded(&self, model_id: &str) {
+        let phase = {
+            let mut state = self.inner.state.lock();
+            let projector_match =
+                model_id == catalog::PROJECTOR_ID && self.inner.role == Role::MediaEmbedder;
+            if state
+                .desired
+                .as_ref()
+                .is_some_and(|(id, _, _)| id == model_id)
+                || projector_match
+            {
+                state.desired = None;
+            }
+            let running_matches = matches!(
+                &state.phase,
+                Phase::Running(running) if running.model_id == model_id || projector_match
+            );
+            if !running_matches {
+                return;
+            }
+            std::mem::replace(&mut state.phase, Phase::Stopped)
+        };
+        if let Phase::Running(running) = phase {
+            self.inner.stop_running(*running);
+        }
+        self.inner.changed.notify_all();
+    }
+
     pub fn stop_if_idle(&self) -> bool {
         let running = {
             let mut state = self.inner.state.lock();
@@ -1860,11 +1998,50 @@ impl LlamaServer {
             pid: running.map(|r| r.pid),
             backend: running.map(|r| r.backend),
             unified: running.is_some_and(|r| r.unified),
+            unified_fallback: running
+                .is_some_and(|r| !r.unified && self.inner.using_fallback(r.backend, &r.model_path)),
         }
     }
 }
 
 impl ServerInner {
+    fn using_fallback(&self, backend: LlamaBackend, model_path: &Path) -> bool {
+        self.failed_unified
+            .lock()
+            .as_ref()
+            .is_some_and(|failure| failure.matches(backend, model_path))
+    }
+
+    fn prefer_unified_on_launch(
+        &self,
+        backend: LlamaBackend,
+        model_path: &Path,
+        now: Instant,
+    ) -> bool {
+        let mut failed = self.failed_unified.lock();
+        if failed
+            .as_ref()
+            .is_some_and(|failure| failure.matches(backend, model_path) && now < failure.retry_at)
+        {
+            return false;
+        }
+        *failed = None;
+        true
+    }
+
+    fn note_unexpected_stop(&self, running: &Running) {
+        *self.failed_unified.lock() = running
+            .unified
+            .then(|| UnifiedFailure::new(running.backend, &running.model_path));
+    }
+
+    fn runtime_matches(&self, running: &Running) -> bool {
+        let prefer_unified =
+            self.expects_unified_for_backend(running.backend, running.projector_path.as_deref());
+        running.unified == prefer_unified
+            || (!running.unified && self.using_fallback(running.backend, &running.model_path))
+    }
+
     fn expects_unified_for_backend(
         &self,
         backend: LlamaBackend,
@@ -1907,11 +2084,7 @@ impl ServerInner {
                         && running.projector_path.as_deref() == projector_path
                         && (task_open
                             || (self.installer.accepts_backend(running.backend)
-                                && running.unified
-                                    == self.expects_unified_for_backend(
-                                        running.backend,
-                                        projector_path,
-                                    ))) =>
+                                && self.runtime_matches(running))) =>
                 {
                     let alive = match running.child.as_mut() {
                         Some(child) => matches!(child.try_wait(), Ok(None)),
@@ -1939,6 +2112,7 @@ impl ServerInner {
                         model_id: running.model_id.clone(),
                         model_path: running.model_path.clone(),
                         backend: running.backend,
+                        unified: running.unified,
                         held_open,
                     });
                 }
@@ -1953,6 +2127,7 @@ impl ServerInner {
                     if let Phase::Running(running) =
                         std::mem::replace(&mut state.phase, Phase::Stopped)
                     {
+                        self.note_unexpected_stop(&running);
                         remove_marker_if(&self.installer.paths, self.port, running.pid);
                     }
                 }
@@ -1979,6 +2154,7 @@ impl ServerInner {
                                 model_id: running.model_id.clone(),
                                 model_path: running.model_path.clone(),
                                 backend: running.backend,
+                                unified: running.unified,
                                 held_open,
                             };
                             state.phase = Phase::Running(Box::new(running));
@@ -2064,6 +2240,46 @@ impl ServerInner {
         record: &InstallRecord,
         binary: &Path,
     ) -> Result<Running> {
+        let attempt = |prefer_unified| {
+            self.launch_once(
+                model_id,
+                model_path,
+                projector_path,
+                backend,
+                record,
+                binary,
+                prefer_unified,
+            )
+        };
+        let prefer_unified = self.prefer_unified_on_launch(backend, model_path, Instant::now());
+        let mut result = attempt(prefer_unified);
+        if let Err(error) = &result
+            && error.is::<UnifiedStartupFailure>()
+        {
+            log::warn!(
+                "lokalbot-inferd {} startup failed, retrying with local llama-server",
+                self.role.label()
+            );
+            *self.failed_unified.lock() = Some(UnifiedFailure::new(backend, model_path));
+            result = attempt(false);
+        }
+        if result.is_err() {
+            self.failed_unified.lock().take();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_once(
+        &self,
+        model_id: &str,
+        model_path: &Path,
+        projector_path: Option<&Path>,
+        backend: LlamaBackend,
+        record: &InstallRecord,
+        binary: &Path,
+        prefer_unified: bool,
+    ) -> Result<Running> {
         let paths = &self.installer.paths;
         let mut extra_args = self.role.extra_args(&record.flags, backend);
         extra_args.extend(self.role.model_spec_args(&record.flags, model_id));
@@ -2075,7 +2291,8 @@ impl ServerInner {
             return Err(AiError::ModelMissing(format!("{model_id} audio encoder")).into());
         }
         let context = self.role.context_tokens_for(backend);
-        let inferd_binary = if projector_path.is_none()
+        let inferd_binary = if prefer_unified
+            && projector_path.is_none()
             && inferd::cli_role_name(self.role).is_some()
             && inferd::unified_enabled_with_setting(self.installer.unified_setting_enabled())
             && binary
@@ -2165,7 +2382,17 @@ impl ServerInner {
             ))
             .into());
         }
-        let token = new_token();
+        let token = self.token.clone();
+        remove_stale_token_files(paths, self.port);
+        let token_file = launch_token_file_path(paths, self.port);
+        lokalbot_core::access::write_secret_atomic(&token_file, format!("{token}\n").as_bytes())
+            .map_err(|err| {
+                AiError::ServerStart(format!(
+                    "could not write authentication token file {}: {err}",
+                    token_file.display()
+                ))
+            })?;
+        let _token_file_guard = TokenFileGuard(token_file.clone());
         let unified_plan = inferd_binary.as_deref().and_then(|inferd_bin| {
             inferd::build_role_launch_plan(
                 self.role,
@@ -2175,7 +2402,7 @@ impl ServerInner {
                 model_path,
                 self.port,
                 context,
-                &token,
+                &token_file,
                 inferd_bin,
                 detected_vram_mib,
             )
@@ -2193,28 +2420,14 @@ impl ServerInner {
             cmd.args(&plan.args);
             (plan.binary, cmd)
         } else {
-            let mut args: Vec<String> = vec![
-                "-m".into(),
-                model_path.to_string_lossy().into_owned(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                self.port.to_string(),
-                "-c".into(),
-                context.to_string(),
-                "-ngl".into(),
-                "99".into(),
-            ];
-            if record.flags.iter().any(|f| f == "--jinja") || record.flags.is_empty() {
-                args.push("--jinja".into());
-            }
-            if record.flags.iter().any(|f| f == "--no-ui") {
-                args.push("--no-ui".into());
-            } else if record.flags.iter().any(|f| f == "--no-webui") {
-                args.push("--no-webui".into());
-            }
-            args.extend(["--api-key".into(), token.clone()]);
-            args.extend(extra_args.iter().cloned());
+            let args = llama_server_args(
+                model_path,
+                self.port,
+                context,
+                &record.flags,
+                &token_file,
+                &extra_args,
+            );
             let mut cmd = server_command(binary);
             cmd.args(&args);
             (binary.to_path_buf(), cmd)
@@ -2226,8 +2439,16 @@ impl ServerInner {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        let start_error = |message| {
+            let error = anyhow::Error::from(AiError::ServerStart(message));
+            if launched_unified {
+                error.context(UnifiedStartupFailure)
+            } else {
+                error
+            }
+        };
         let mut child = process::spawn_tied(command).map_err(|err| {
-            AiError::ServerStart(format!(
+            start_error(format!(
                 "could not run {}: {err}",
                 launched_binary.display()
             ))
@@ -2303,7 +2524,7 @@ impl ServerInner {
                     None => summary.to_string(),
                 },
             };
-            anyhow::Error::from(AiError::ServerStart(message))
+            start_error(message)
         };
         let attempts = if backend == LlamaBackend::Cuda {
             1200
@@ -2495,11 +2716,7 @@ impl ServerInner {
                         let timed_out = state
                             .idle_since
                             .is_some_and(|since| since.elapsed() >= self.role.idle_timeout());
-                        let mode_changed = running.unified
-                            != self.expects_unified_for_backend(
-                                running.backend,
-                                running.projector_path.as_deref(),
-                            )
+                        let mode_changed = !self.runtime_matches(running)
                             || !self.installer.accepts_backend(running.backend);
                         timed_out || mode_changed
                     }
@@ -2636,6 +2853,7 @@ impl RuntimeManager {
             inner: Arc::new(ServerInner {
                 role,
                 port: role.port(),
+                token: new_token(),
                 installer: installer.clone(),
                 state: Mutex::new(ServerState {
                     phase: Phase::Stopped,
@@ -2644,6 +2862,7 @@ impl RuntimeManager {
                     idle_since: None,
                     desired: None,
                 }),
+                failed_unified: Mutex::new(None),
                 changed: Condvar::new(),
             }),
         };
@@ -2695,6 +2914,7 @@ impl RuntimeManager {
             != inferd::unified_enabled_with_setting(enabled)
         {
             for role in [Role::Main, Role::Embedder, Role::Autocomplete] {
+                self.server(role).inner.failed_unified.lock().take();
                 self.server(role).stop_if_idle();
             }
         }
@@ -2907,6 +3127,12 @@ impl RuntimeManager {
     pub fn shutdown(&self) {
         for server in &self.shared.servers {
             server.stop();
+        }
+    }
+
+    pub fn stop_model(&self, model_id: &str) {
+        for server in &self.shared.servers {
+            server.stop_if_loaded(model_id);
         }
     }
 
@@ -3859,6 +4085,7 @@ mod tests {
         let server = ServerInner {
             role: Role::Main,
             port,
+            token: new_token(),
             installer: manager.shared.installer.clone(),
             state: Mutex::new(ServerState {
                 phase: Phase::Stopped,
@@ -3867,6 +4094,7 @@ mod tests {
                 idle_since: None,
                 desired: None,
             }),
+            failed_unified: Mutex::new(None),
             changed: Condvar::new(),
         };
         let binary = dir.path().join(SERVER_BINARY);
@@ -3906,6 +4134,7 @@ mod tests {
         Arc::new(ServerInner {
             role: Role::Main,
             port: 9,
+            token: new_token(),
             installer: manager.shared.installer.clone(),
             state: Mutex::new(ServerState {
                 phase: Phase::Running(Box::new(Running {
@@ -3926,6 +4155,7 @@ mod tests {
                 idle_since: None,
                 desired: None,
             }),
+            failed_unified: Mutex::new(None),
             changed: Condvar::new(),
         })
     }
@@ -4090,6 +4320,7 @@ mod tests {
         let server = ServerInner {
             role: Role::Autocomplete,
             port,
+            token: new_token(),
             installer: inner.installer.clone(),
             state: Mutex::new(ServerState {
                 phase: Phase::Stopped,
@@ -4098,6 +4329,7 @@ mod tests {
                 idle_since: None,
                 desired: None,
             }),
+            failed_unified: Mutex::new(None),
             changed: Condvar::new(),
         };
         let thread = std::thread::spawn(move || {
@@ -4221,6 +4453,166 @@ mod tests {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
         assert_ne!(token, new_token());
+    }
+
+    #[test]
+    fn llama_server_args_uses_api_key_file_and_never_puts_secret_on_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LibraryPaths::new(dir.path());
+        let token = new_token();
+        let token_file = launch_token_file_path(&paths, 17_872);
+        let guard = {
+            lokalbot_core::access::write_secret_atomic(
+                &token_file,
+                format!("{token}\n").as_bytes(),
+            )
+            .unwrap();
+            TokenFileGuard(token_file.clone())
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let args = llama_server_args(
+            Path::new("/models/qwen.gguf"),
+            17_872,
+            32_768,
+            &["--jinja".into(), "--no-webui".into()],
+            &token_file,
+            &["--parallel".into(), "2".into()],
+        );
+        assert!(!args.contains(&"--api-key".to_string()));
+        assert!(!args.contains(&token));
+        let flag_idx = args.iter().position(|a| a == "--api-key-file").unwrap();
+        assert_eq!(args[flag_idx + 1], token_file.to_string_lossy());
+        drop(guard);
+        assert!(!token_file.exists());
+    }
+
+    #[test]
+    fn token_files_are_named_per_launch_and_only_dead_owners_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LibraryPaths::new(dir.path());
+        let first = launch_token_file_path(&paths, 17_872);
+        let second = launch_token_file_path(&paths, 17_872);
+        assert_ne!(first, second);
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            token_file_owner(&name(&first), 17_872),
+            Some(std::process::id())
+        );
+        assert_eq!(token_file_owner(&name(&first), 1_787), None);
+        assert_eq!(token_file_owner("llama-server-17872.json", 17_872), None);
+
+        let dead = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_pid = dead.id();
+        let mut dead = dead;
+        dead.wait().unwrap();
+        let stale = dir
+            .path()
+            .join(format!("llama-server-17872-{dead_pid}-0123abcd.token"));
+        let live_other = dir
+            .path()
+            .join(format!("llama-server-17873-{dead_pid}-0123abcd.token"));
+        for file in [&first, &second, &stale, &live_other] {
+            std::fs::write(file, b"t\n").unwrap();
+        }
+        remove_stale_token_files(&paths, 17_872);
+        assert!(first.exists() && second.exists());
+        assert!(live_other.exists());
+        assert_eq!(stale.exists(), process::pid_alive(dead_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restarts_in_one_process_keep_the_token_and_use_a_fresh_token_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
+        let log = dir.path().join("launches.log");
+        let binary = dir.path().join(SERVER_BINARY);
+        let script = format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --api-key-file ]; then\n    printf '%s %s\\n' \"$2\" \"$(cat \"$2\")\" >> '{}'\n  fi\n  shift\ndone\nexit 3\n",
+            log.display()
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wait_until_runnable(&binary);
+        let record = InstallRecord {
+            build: LLAMA_BUILD.into(),
+            asset: "test".into(),
+            sha256: String::new(),
+            backend: LlamaBackend::Cpu,
+            server: SERVER_BINARY.into(),
+            version: String::new(),
+            flags: Vec::new(),
+            probe: PROBE_VERSION,
+            cuda_libraries: None,
+            cuda_unverified: false,
+        };
+        let server_on = |port: u16| ServerInner {
+            role: Role::Main,
+            port,
+            token: new_token(),
+            installer: manager.shared.installer.clone(),
+            state: Mutex::new(ServerState {
+                phase: Phase::Stopped,
+                leases: 0,
+                held_open: 0,
+                idle_since: None,
+                desired: None,
+            }),
+            failed_unified: Mutex::new(None),
+            changed: Condvar::new(),
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let this_process = server_on(port);
+        let other_process = server_on(port);
+        for server in [&this_process, &this_process, &other_process] {
+            assert!(
+                server
+                    .launch(
+                        "test",
+                        Path::new("test.gguf"),
+                        None,
+                        LlamaBackend::Cpu,
+                        &record,
+                        &binary,
+                    )
+                    .is_err()
+            );
+        }
+
+        let launches: Vec<(String, String)> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (file, token) = line.split_once(' ').unwrap();
+                (file.to_string(), token.to_string())
+            })
+            .collect();
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[0].1, this_process.token);
+        assert_eq!(launches[1].1, this_process.token);
+        assert_eq!(launches[2].1, other_process.token);
+        assert_ne!(this_process.token, other_process.token);
+        assert_ne!(launches[0].0, launches[1].0);
+        assert_ne!(launches[1].0, launches[2].0);
+        for (file, _) in &launches {
+            assert!(Path::new(file).starts_with(dir.path()));
+            assert!(!Path::new(file).exists());
+        }
     }
 
     #[test]
@@ -4751,10 +5143,107 @@ mod tests {
     }
 
     #[test]
+    fn failed_unified_launch_is_local_to_the_model_and_backend_and_resets_on_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
+        let server = &manager.server(Role::Autocomplete).inner;
+        let folder = fixture_record(&manager.shared.installer, LlamaBackend::Cpu, None);
+        let lib = if cfg!(windows) {
+            "llama.dll"
+        } else if cfg!(target_os = "macos") {
+            "libllama.dylib"
+        } else {
+            "libllama.so"
+        };
+        std::fs::write(folder.join(lib), b"").unwrap();
+        let dir = manager.paths().runtimes_dir().join("lokalbot-inferd");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("lokalbot-inferd{}", std::env::consts::EXE_SUFFIX)),
+            b"invalid",
+        )
+        .unwrap();
+        let model = Path::new("autocomplete.gguf");
+        let backend = LlamaBackend::Cpu;
+        let (record, binary) = manager.shared.installer.record(backend).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let test_server = ServerInner {
+            role: Role::Autocomplete,
+            port,
+            token: new_token(),
+            installer: manager.shared.installer.clone(),
+            state: Mutex::new(ServerState {
+                phase: Phase::Stopped,
+                leases: 0,
+                held_open: 0,
+                idle_since: None,
+                desired: None,
+            }),
+            failed_unified: Mutex::new(None),
+            changed: Condvar::new(),
+        };
+        assert!(test_server.expects_unified_for_backend(backend, None));
+        let Err(error) = test_server.launch("lfm2.5", model, None, backend, &record, &binary)
+        else {
+            panic!("the fallback fixture must fail to execute")
+        };
+        assert!(error.to_string().contains(SERVER_BINARY), "{error:#}");
+        assert!(!test_server.using_fallback(backend, model));
+
+        let mut running = Running {
+            pid: std::process::id(),
+            child: None,
+            borrowed: true,
+            model_path: model.to_owned(),
+            projector_path: None,
+            model_id: "lfm2.5".into(),
+            binary,
+            token: "t".into(),
+            tail: Default::default(),
+            backend,
+            unified: true,
+        };
+        server.note_unexpected_stop(&running);
+        running.unified = false;
+        assert!(server.runtime_matches(&running));
+        assert!(server.using_fallback(backend, model));
+        assert!(!server.using_fallback(LlamaBackend::Vulkan, model));
+        assert!(!server.using_fallback(backend, Path::new("other.gguf")));
+        assert!(!test_server.using_fallback(backend, model));
+        server.note_unexpected_stop(&running);
+        assert!(!server.using_fallback(backend, model));
+        assert!(!server.runtime_matches(&running));
+
+        running.unified = true;
+        server.note_unexpected_stop(&running);
+        assert!(server.prefer_unified_on_launch(backend, Path::new("other.gguf"), Instant::now()));
+        assert!(!server.using_fallback(backend, model));
+        server.note_unexpected_stop(&running);
+        assert!(server.prefer_unified_on_launch(LlamaBackend::Vulkan, model, Instant::now()));
+        assert!(!server.using_fallback(backend, model));
+        server.note_unexpected_stop(&running);
+        let retry = Instant::now() + UnifiedFailure::COOLDOWN;
+        assert!(server.prefer_unified_on_launch(backend, model, retry));
+        assert!(!server.using_fallback(backend, model));
+
+        server.note_unexpected_stop(&running);
+        running.unified = false;
+        server.stop_running(running);
+        assert!(server.using_fallback(backend, model));
+        assert!(!server.prefer_unified_on_launch(backend, model, Instant::now()));
+        manager.set_unified_inference_enabled(false);
+        assert!(!server.using_fallback(backend, model));
+    }
+
+    #[test]
     fn toggling_unified_inference_stops_idle_unified_roles_only() {
         let dir = tempfile::tempdir().unwrap();
         let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
-        assert!(!manager.shared.installer.unified_setting_enabled());
+        assert!(manager.shared.installer.unified_setting_enabled());
 
         let seed_running = |role: Role, leases: usize, unified: bool| {
             let mut state = manager.server(role).inner.state.lock();
@@ -4774,13 +5263,13 @@ mod tests {
             }));
         };
 
-        seed_running(Role::Main, 0, false);
-        seed_running(Role::Embedder, 1, false);
-        seed_running(Role::Autocomplete, 0, false);
+        seed_running(Role::Main, 0, true);
+        seed_running(Role::Embedder, 1, true);
+        seed_running(Role::Autocomplete, 0, true);
         seed_running(Role::QwenAsr, 0, false);
 
-        manager.set_unified_inference_enabled(true);
-        assert!(manager.shared.installer.unified_setting_enabled());
+        manager.set_unified_inference_enabled(false);
+        assert!(!manager.shared.installer.unified_setting_enabled());
         assert!(!manager.server(Role::Main).status().running);
         assert!(!manager.server(Role::Autocomplete).status().running);
         assert!(
@@ -4810,6 +5299,7 @@ mod tests {
     fn agent_held_model_reuses_same_model_after_unified_toggle_and_still_refuses_other_model() {
         let dir = tempfile::tempdir().unwrap();
         let manager = RuntimeManager::new(LibraryPaths::new(dir.path()), &Settings::default());
+        manager.set_unified_inference_enabled(false);
         let cpu_folder = fixture_record(&manager.shared.installer, LlamaBackend::Cpu, None);
         let lib_name = if cfg!(target_os = "macos") {
             "libllama.dylib"

@@ -62,7 +62,12 @@ struct SettingsScreen: View {
         }
         .sheet(isPresented: $showingPairing) { PairingScreen() }
         .task(id: session.revision) {
-            storageBytes = CompanionStorage.usedBytes()
+            let bytes = await Task.detached(priority: .utility) {
+                CompanionStorage.usedBytes()
+            }.value
+            if !Task.isCancelled {
+                storageBytes = bytes
+            }
         }
     }
 
@@ -155,7 +160,7 @@ struct SettingsScreen: View {
     }
 
     private var receivesSection: some View {
-        let classes = session.manifest?.dataClasses ?? .init()
+        let classes = session.manifest?.dataClasses ?? Manifest.DataClasses()
         let items: [(String, String, Bool)] = [
             ("Meetings and summaries", "waveform.circle", classes.meetings),
             ("Transcripts", "text.quote", classes.transcripts),

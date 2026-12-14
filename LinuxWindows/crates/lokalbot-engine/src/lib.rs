@@ -198,7 +198,12 @@ impl Shared {
         let client = lokalbot_ai::think::ThinkClient::new(&self.runtime, settings)?;
         Ok(match settings.summarizer_backend {
             lokalbot_core::settings::SummarizerBackend::OpenAICompatible => {
-                client.with_api_key(secrets::openai_api_key())
+                let key = secrets::api_key_for_server(
+                    &settings.openai_base_url,
+                    "think",
+                    secrets::openai_api_key(),
+                )?;
+                client.with_api_key(key)
             }
             _ => client,
         })
@@ -588,7 +593,10 @@ fn dispatch(shared: Arc<Shared>, commands: Sender<Command>, receiver: Receiver<C
             Command::StopAnswer => ask.stop(),
             Command::DownloadModel(id) => models.download(&id),
             Command::CancelDownload(id) => models.cancel(&id),
-            Command::DeleteModel(id) => models.delete(&id),
+            Command::DeleteModel(id) => {
+                models.delete(&id);
+                model_checks.invalidate_model(&id);
+            }
             Command::PrepareModels => models.prepare_for_settings(),
             Command::SetDayMemoryPaused(paused) => day_memory.set_paused(paused),
             Command::WriteProjectNote(project_id) => project_notes.write(project_id),

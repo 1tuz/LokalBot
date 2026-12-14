@@ -149,6 +149,7 @@ struct AppSettings: Codable, Equatable {
     var detectOtherBrowserCalls = false
     var additionalCallApps: [AdditionalCallApp] = []
     var additionalCallBundleIDs: Set<String> { Set(additionalCallApps.map(\.id)) }
+    var startConfirmationSeconds: TimeInterval = Self.defaultStartConfirmationSeconds
     var stopDebounceSeconds: TimeInterval = Self.defaultStopDebounceSeconds
 
     var calendarDetectionEnabled: Bool = false
@@ -156,7 +157,7 @@ struct AppSettings: Codable, Equatable {
     var requireCalendarForBrowser: Bool = false
 
     var menuBarOnly: Bool = true
-    var unifiedInferenceEnabled: Bool = false
+    var unifiedInferenceEnabled: Bool = true
     var appTheme: AppTheme = .system
     var appLanguage: AppLanguage = .system
     var textSize: AppTextSize = .standard
@@ -559,6 +560,16 @@ struct AppSettings: Codable, Equatable {
     var cotypingLearningExamplesInPrompt: Int = 3
 
     static let currentMeetingSettingsVersion: Int = 1
+    static let defaultStartConfirmationSeconds: TimeInterval = 12
+    static let startConfirmationRange = ClosedRange(uncheckedBounds: (
+        lower: TimeInterval(SettingRegistry.startConfirmationSecondsRange.lowerBound),
+        upper: TimeInterval(SettingRegistry.startConfirmationSecondsRange.upperBound)))
+
+    static func normalizedStartConfirmationSeconds(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite else { return defaultStartConfirmationSeconds }
+        return min(max(seconds.rounded(), startConfirmationRange.lowerBound), startConfirmationRange.upperBound)
+    }
+
     static let defaultStopDebounceSeconds: TimeInterval = 15
     static let legacyDefaultStopDebounceSeconds: TimeInterval = 60
     static let minimumStopDebounceSeconds: TimeInterval = 5
@@ -716,6 +727,7 @@ struct AppSettings: Codable, Equatable {
         case autoRecordMode
         case detectOtherBrowserCalls
         case additionalCallApps
+        case startConfirmationSeconds
         case stopDebounceSeconds
         case calendarDetectionEnabled
         case useCalendarTitles
@@ -943,6 +955,9 @@ struct AppSettings: Codable, Equatable {
     func save(to defaults: UserDefaults = Self.defaults) {
         if let data = try? JSONEncoder().encode(self) {
             defaults.set(data, forKey: Self.key)
+            if defaults === Self.defaults {
+                DockPolicy.invalidateSettingsCache()
+            }
         }
     }
 
@@ -955,6 +970,8 @@ struct AppSettings: Codable, Equatable {
         try c.encode(autoRecordMode, forKey: .autoRecordMode)
         try c.encode(detectOtherBrowserCalls, forKey: .detectOtherBrowserCalls)
         try c.encode(additionalCallApps, forKey: .additionalCallApps)
+        try c.encode(Self.normalizedStartConfirmationSeconds(startConfirmationSeconds),
+                     forKey: .startConfirmationSeconds)
         try c.encode(
             Self.migratedStopDebounceSeconds(
                 stopDebounceSeconds,
@@ -1178,6 +1195,8 @@ struct AppSettings: Codable, Equatable {
         } else {
             additionalCallApps = AdditionalCallApp.fromLegacyList(decode(.additionalCallApps, ""))
         }
+        startConfirmationSeconds = Self.normalizedStartConfirmationSeconds(
+            decode(.startConfirmationSeconds, defaults.startConfirmationSeconds))
         stopDebounceSeconds = Self.migratedStopDebounceSeconds(
             decode(.stopDebounceSeconds, defaults.stopDebounceSeconds),
             decodedSettingsVersion: meetingSettingsVersion)

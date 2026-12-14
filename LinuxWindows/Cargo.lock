@@ -4643,6 +4643,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "ureq 3.5.2",
+ "url",
  "uuid",
  "whatlang",
  "windows 0.62.2",
@@ -4741,6 +4742,7 @@ dependencies = [
  "hex",
  "log",
  "lokalbot-i18n",
+ "lokalbot-infer-ipc",
  "parking_lot",
  "regex",
  "rusqlite",
@@ -4841,6 +4843,7 @@ name = "lokalbot-infer-ggml"
 version = "0.15.2"
 dependencies = [
  "anyhow",
+ "libc",
  "libloading",
  "lokalbot-infer-core",
  "lokalbot-infer-proto",
@@ -4861,6 +4864,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

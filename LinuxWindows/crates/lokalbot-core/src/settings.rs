@@ -6,6 +6,17 @@ use crate::model::activity::ScreenContextMode;
 
 const DREAMING_FIRST_ELIGIBLE_KEY: &str = "dreamingFirstEligibleDayKey";
 
+pub const DEFAULT_START_CONFIRMATION_SECONDS: i64 = 12;
+pub const MIN_START_CONFIRMATION_SECONDS: i64 = 3;
+pub const MAX_START_CONFIRMATION_SECONDS: i64 = 30;
+
+pub fn normalize_start_confirmation_seconds(seconds: i64) -> i64 {
+    seconds.clamp(
+        MIN_START_CONFIRMATION_SECONDS,
+        MAX_START_CONFIRMATION_SECONDS,
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -25,6 +36,7 @@ pub struct Settings {
     pub detect_other_browser_calls: bool,
     #[serde(deserialize_with = "deserialize_call_apps")]
     pub additional_call_apps: Vec<AdditionalCallApp>,
+    pub start_confirmation_seconds: i64,
     pub stop_debounce_seconds: f64,
     pub record_system_audio: bool,
     pub microphone_device: String,
@@ -241,6 +253,7 @@ impl Default for Settings {
             auto_record_mode: AutoRecordMode::Ask,
             detect_other_browser_calls: false,
             additional_call_apps: Vec::new(),
+            start_confirmation_seconds: DEFAULT_START_CONFIRMATION_SECONDS,
             stop_debounce_seconds: 15.0,
             record_system_audio: true,
             microphone_device: String::new(),
@@ -298,7 +311,7 @@ impl Default for Settings {
             agent_reasoning_level: None,
             semantic_search_enabled: true,
             llama_backend: "auto".into(),
-            unified_inference_enabled: false,
+            unified_inference_enabled: true,
 
             dictation_enabled: false,
             dictation_intent: DictationIntent::Transcribe,
@@ -1338,22 +1351,22 @@ mod tests {
         assert_eq!(back, Settings::default());
         assert!(json.contains("\"autoRecordMode\":\"Ask via notification\""));
         assert!(json.contains("\"builtInModelID\":\"qwen3.5-4b-lokalbot-v4\""));
-        assert!(json.contains("\"unifiedInferenceEnabled\":false"));
+        assert!(json.contains("\"unifiedInferenceEnabled\":true"));
     }
 
     #[test]
-    fn unified_inference_defaults_off_and_round_trips_with_the_mac_key() {
+    fn unified_inference_defaults_on_and_preserves_opt_out_with_the_mac_key() {
         let older: Settings = serde_json::from_str("{}").unwrap();
-        assert!(!older.unified_inference_enabled);
-
-        let enabled = Settings {
-            unified_inference_enabled: true,
-            ..Settings::default()
-        };
-        let json = serde_json::to_value(&enabled).unwrap();
-        assert_eq!(json["unifiedInferenceEnabled"], true);
-        let back: Settings = serde_json::from_value(json).unwrap();
-        assert!(back.unified_inference_enabled);
+        assert!(older.unified_inference_enabled);
+        for saved in [false, true] {
+            let json = serde_json::json!({"unifiedInferenceEnabled": saved});
+            let settings: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(settings.unified_inference_enabled, saved);
+            assert_eq!(
+                serde_json::to_value(&settings).unwrap()["unifiedInferenceEnabled"],
+                saved
+            );
+        }
     }
 
     #[test]

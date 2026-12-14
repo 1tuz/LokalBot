@@ -1230,6 +1230,8 @@
 "View all" = "সব দেখুন";
 "visible text" = "দৃশ্যমান পাঠ্য";
 "Voice" = "কণ্ঠ";
+"Audio confirmation before starting" = "শুরু করার আগে অডিও নিশ্চিতকরণ";
+"Shorter times can mistake notification sounds for meetings." = "সময় কমালে বিজ্ঞপ্তির শব্দকে ভুল করে মিটিং হিসেবে শনাক্ত করা হতে পারে।";
 "Wait before stopping" = "থামানোর আগে অপেক্ষা করুন";
 "Waiting for models" = "মডেলের জন্য অপেক্ষা করছে";
 "wants to change LokalBot settings." = "LokalBot-এর সেটিংস বদলাতে চায়।";
@@ -2667,6 +2669,7 @@
 "In single-line fields outside chat apps and code editors, Tab dismisses the suggestion and moves to the next field instead of accepting." = "চ্যাট অ্যাপ ও কোড এডিটরের বাইরে এক লাইনের ফিল্ডে Tab পরামর্শটি বাদ দিয়ে গ্রহণ না করে পরবর্তী ফিল্ডে নিয়ে যায়।";
 "Pause in Low Power Mode" = "লো পাওয়ার মোডে বিরতি দিন";
 "Pause suggestions while Low Power Mode is on to save battery." = "ব্যাটারি বাঁচাতে লো পাওয়ার মোড চালু থাকলে পরামর্শগুলো বিরতি দিন।";
+"This model is text-only. Shadow Mode will no longer accept image attachments." = "এই মডেলটি শুধু লেখা সমর্থন করে। শ্যাডো মোডে আর ছবি সংযুক্ত করা যাবে না।";
 "New default models available" = "নতুন ডিফল্ট মডেল উপলব্ধ";
 "Upgrade %@ to LokalBot's new fine-tuned defaults (%@). Your current models stay active until the download finishes." = "%@-কে LokalBot-এর নতুন ফাইন-টিউন করা ডিফল্ট মডেলে আপগ্রেড করুন (%@)। ডাউনলোড শেষ না হওয়া পর্যন্ত আপনার বর্তমান মডেলগুলি চালু থাকবে।";
 "Switch %@ to LokalBot's new fine-tuned defaults. They are already downloaded." = "%@-কে LokalBot-এর নতুন ফাইন-টিউন করা ডিফল্ট মডেলে পরিবর্তন করুন। এগুলি ইতিমধ্যেই ডাউনলোড করা আছে।";

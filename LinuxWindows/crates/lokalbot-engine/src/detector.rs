@@ -33,10 +33,12 @@ impl Detector {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("lokalbot-meeting-detector".into())
             .spawn(move || run(shared, commands, flag, detector))
-            .expect("spawning the meeting detector");
+        {
+            log::error!("could not start the meeting detector thread: {err}");
+        }
         Self { stop }
     }
 
@@ -69,6 +71,7 @@ fn run(
         let event = shared.calendar.active_event(&settings, now);
         let (events, current) = {
             let mut detector = detector.lock();
+            detector.set_start_confirmation_seconds(settings.start_confirmation_seconds);
             detector.set_stop_debounce(Duration::from_secs_f64(
                 settings.stop_debounce_seconds.clamp(5.0, 120.0),
             ));

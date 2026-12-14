@@ -31,9 +31,15 @@ Where: `LinuxWindows/crates/lokalbot-engine/src/companion/advertise.rs`, `LokalB
 
 ### Only loopback, private, link-local and Tailscale addresses may connect
 
-The address filter accepts loopback, private LAN, link-local, IPv6 ULA (Tailscale's `fd7a:115c:a1e0::/48` included) and Tailscale/CGNAT `100.64.0.0/10`. IPv4-mapped IPv6 addresses are unwrapped before the check.
+Both the host and the sync client enforce the address filter (`is_allowed_peer`), which accepts loopback, private LAN, link-local, IPv6 ULA (Tailscale's `fd7a:115c:a1e0::/48` included) and Tailscale/CGNAT `100.64.0.0/10`. IPv4-mapped IPv6 addresses are unwrapped before the check. The client filters every resolved socket before dialing and `net::connect` refuses any disallowed socket. Pairing payload parsing also rejects any payload containing a public IP, non-canonical IP literal or public hostname, allowing only permitted IP literals and local/Tailscale names (`localhost`, `.local`, `.ts.net`, `.home.arpa`).
 
-Where: `LinuxWindows/crates/lokalbot-sync/src/net.rs` (`is_allowed_peer`).
+Where: `LinuxWindows/crates/lokalbot-sync/src/net.rs` (`is_allowed_peer`, `is_allowed_pairing_address`, `resolve`, `connect`), `LinuxWindows/crates/lokalbot-sync/src/pairing.rs` (`Payload::parse`), `LinuxWindows/crates/lokalbot-sync/src/client/mod.rs` (`connections`), `Companion/ios/LokalBotCompanionKit/Sources/LokalBotCompanionKit/Models/PairingPayload.swift`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/pairing/PairingLink.kt`.
+
+### Android does not expose `lokalbot://pair` to web browsers
+
+Pairing happens through the in-app QR scanner or by pasting a link, matching iOS (which registers no `lokalbot://` URL scheme). Android keeps `ACTION_VIEW` with `CATEGORY_DEFAULT` so local `adb shell am start` end-to-end tests can launch pairing, but drops `CATEGORY_BROWSABLE` so web pages cannot trigger drive-by pairing flows on a shared local network.
+
+Where: `Companion/android/app/src/main/AndroidManifest.xml`.
 
 ### A loopback host always serves 127.0.0.1
 
@@ -81,15 +87,15 @@ Where: `LinuxWindows/crates/lokalbot-engine/src/companion/mod.rs` (`CompanionPai
 
 ### Android wraps its device key with a Keystore key and keeps it out of backups
 
-The long-term X25519 private key is encrypted with an AES-GCM key that never leaves the Android Keystore (StrongBox when the device has one). The encrypted key lives in no-backup storage, so it is never copied to another device.
+The long-term X25519 private key is encrypted with an AES-GCM key that never leaves the Android Keystore (StrongBox when the device has one, falling back to TEE/software Keystore on both `StrongBoxUnavailableException` and `ProviderException`). Reads, writes and erasure are synchronized and write through a unique temporary file before moving into place. A provider or general security failure gets one retry and leaves the pairing and database intact if it persists. Only the vault can identify a permanently invalidated key, failed authentication tag or malformed envelope. In these cases, while paired, `AppContainer` preserves any held unsent recordings, erases the unreadable vault and device id, and returns to unpaired mode so the user can pair again instead of staying stuck.
 
-Where: `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/security/DeviceKeyVault.kt` (`DeviceKeyVault`).
+Where: `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/security/DeviceKeyVault.kt` (`DeviceKeyVault`), `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/AppContainer.kt` (`openPaired`, `recoverFromUnreadableKey`).
 
-### Removing a device revokes its key; the device erases its copy but keeps unsent recordings
+### Removing a device revokes its key; the device erases its key and id even when unsent recordings stay
 
-Removing a device forgets it and remembers its key as revoked, so a later session from it is told to erase its copy. The device then wipes its local copy, but recordings that haven't reached the computer stay: they exist nowhere else, and removing a device is often the first step of pairing it again. On Android the welcome screen says so, and pairing again sends them.
+Removing a device forgets it and remembers its key as revoked, so a later session from it (sync, upload, interactive Ask, or queued Ask) is told to erase its copy. Both iOS and Android immediately erase the static private key and device id on unpair and revocation even when unsent recordings remain on disk, so re-pairing always generates a fresh identity while keeping those recordings for upload. On iOS, `ClientSlot` clears the in-memory `SyncClient` atomically with `DeviceIdentity.reset()` so a failed Keychain recreation cannot retain a revoked key in memory.
 
-Where: `LinuxWindows/crates/lokalbot-sync/src/server/store.rs` (`HostStore.remove_device`), `LinuxWindows/crates/lokalbot-sync/src/client/mod.rs` (`SyncClient::finish`), `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/AppContainer.kt` (`AppContainer.heldRecordings`).
+Where: `LinuxWindows/crates/lokalbot-sync/src/server/store.rs` (`HostStore.remove_device`), `LinuxWindows/crates/lokalbot-sync/src/client/mod.rs` (`SyncClient::finish`), `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/AppContainer.kt` (`AppContainer.eraseAfterRevocation`), `Companion/ios/LokalBotCompanionKit/Sources/LokalBotCompanionKit/Platform/DeviceIdentity.swift` (`ClientSlot`), `Companion/ios/App/Platform/RustStore.swift`.
 
 ## What reaches a device
 
@@ -101,9 +107,9 @@ Where: `LinuxWindows/crates/lokalbot-engine/src/companion/builder.rs`, `LinuxWin
 
 ### Record JSON follows one set of conventions
 
-Records are schema version 1 (`Companion/protocol/records.md`, `CompanionRecords.swift`). Optional fields are omitted, never `null`; instants are ISO 8601 UTC strings with milliseconds; calendar days are `YYYY-MM-DD` in the computer's time zone; offsets inside a meeting are seconds from the start of its audio.
+Records are schema version 1 (`Companion/protocol/records.md`, `CompanionRecords.swift`). Optional fields are omitted, never `null`; instants are ISO 8601 UTC strings with milliseconds; calendar days are `YYYY-MM-DD` in the computer's time zone; offsets inside a meeting are seconds from the start of its audio. `Companion/protocol/fixtures/schema-edge-cases.json` exercises omitted optional fields (including `DayDigest.generatedAt`), `syncNote` metadata, and unknown `AnswerLocation` values (which both clients treat as `remote`, never `mac`), and is decoded by the Mac, Rust, iOS and Android test suites to prevent schema drift. Unset `DataClasses` default to all off on both clients.
 
-Where: `LinuxWindows/crates/lokalbot-engine/src/companion/records.rs`.
+Where: `LinuxWindows/crates/lokalbot-engine/src/companion/records.rs`, `Companion/protocol/fixtures/schema-edge-cases.json`.
 
 ### Day Digests reach phones without the evidence log or screen citations
 
@@ -268,6 +274,26 @@ Where: `Companion/ios/LokalBotCompanionKit/Sources/LokalBotCompanionKit/Models/S
 Android's name hue is the Mac's `CaptureStyle.color` hue in degrees: djb2 over the UTF-8 bytes with 64-bit unsigned wrapping arithmetic (tokens.json `nameColor`).
 
 Where: `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/theme/BrandColors.kt` (`BrandColors.nameHue`).
+
+### Blocking sync, upload and Ask calls accept a `CancelToken`
+
+`SyncClient::sync_cancellable`, `upload_recordings_cancellable` and `ask_cancellable` take a shared `CancelToken` that tracks the active TCP stream and encrypted channel. Calling `cancel()` requests socket shutdown. Cancellable sessions also cap socket read waits at 200 ms because blocking reads on Windows can outlast shutdown. The receiver checks cancellation again after waking and before accepting a normal reply. A call still waiting for another sync’s lock gives up too. Cancellation surfaces as `SyncError::Io("Cancelled.")`, except that a revocation still wins. A sync that already finished is not failed by a late cancel. A cancelled sync keeps its unanswered ops queued and leaves the cursor where it was, so the next sync resends and catches up. A cancelled upload leaves the recording waiting. A cancelled Ask closes cleanly without queueing the question or saving an answer. The original `sync`, `upload_recordings` and `ask` stay as they were.
+
+On iOS, `BackgroundRefresh` registers its `BGAppRefreshTask` handler on a background queue, skips scheduling and cancels pending requests while unpaired, retries a failed status lookup on the next scheduled refresh, runs status lookup, discovery and sync off the main actor with a 20 s time budget, and wires `task.expirationHandler` to cancel the task and wait for the Rust sync to unwind before calling `setTaskCompleted`, preventing `0xdead10cc` termination on suspended SQLite locks. `RustStore` cancels the token when the Swift task is cancelled and reports it as `CancellationError`, which `CompanionSession.syncNow()` does not show as a failed sync, so leaving the foreground cancels the foreground sync loop's call cleanly. On Android, `RustRepository` runs the blocking call in a child coroutine on the IO dispatcher and cancels the token when the calling coroutine is cancelled, then rethrows the cancellation. `UploadWorker` enqueues with `ExistingWorkPolicy.APPEND_OR_REPLACE` so a new recording never cancels an active upload, `SyncWorker` and `UploadWorker` honor stop, and `AskViewModel.stop()` cancels the active Rust Ask call.
+
+Where: `LinuxWindows/crates/lokalbot-sync/src/cancel.rs`, `LinuxWindows/crates/lokalbot-sync/src/client/mod.rs`, `LinuxWindows/crates/lokalbot-sync/src/client/recordings.rs`, `Companion/ios/LokalBotCompanionKit/Sources/LokalBotCompanionKit/Platform/BackgroundRefreshCoordinator.swift`, `Companion/ios/App/Platform/BackgroundServices.swift`, `Companion/ios/App/Platform/RustStore.swift`, `Companion/ios/LokalBotCompanionKit/Sources/LokalBotCompanionKit/Data/CompanionSession.swift`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/sync/SyncWork.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/data/RustRepository.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/ask/AskViewModel.kt`.
+
+### Android detail ViewModels scope to the active entry and share flows while subscribed
+
+`ListDetailLayout` provides a per-entry `ViewModelStore` through `DetailEntryScopes` so switching to another meeting, action, person or project, or navigating back to the list, clears the previous detail ViewModel instead of retaining one per id in the library store. `LibraryScopes` clears its store when the repository becomes `null`. ViewModel state flows use `SharingStarted.WhileSubscribed(5_000)` instead of `Eagerly`, and `TimelineViewModel` bounds loaded days to `3_650` to match iOS. Catch blocks inside suspend paths rethrow `CancellationException`.
+
+Where: `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/CompanionRoot.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/adaptive/ListDetail.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/common/LibraryViewModel.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/timeline/TimelineViewModel.kt`.
+
+### Storage, metadata, recording store and camera I/O stay off the main thread
+
+Android loads `UnpairedRecordingsStore` lazily on `Dispatchers.IO` instead of reading `index.json` in its constructor during `Application.onCreate`, loads package version and biometric availability in `MainActivity` on `Dispatchers.IO`, and computes storage size and license text on `Dispatchers.IO` when Settings opens. iOS computes `CompanionStorage.usedBytes()` in a detached utility task and serializes `AVCaptureSession` configuration, `startRunning()`, and `stopRunning()` on a dedicated serial queue.
+
+Where: `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/data/UnpairedRecordingsStore.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/MainActivity.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/CompanionRoot.kt`, `Companion/android/app/src/main/java/me/dotenv/lokalbot/companion/ui/settings/SettingsScreen.kt`, `Companion/ios/App/Screens/Settings/SettingsScreen.swift`, `Companion/ios/App/Screens/Settings/QRScannerView.swift`.
 
 ## Consequences
 

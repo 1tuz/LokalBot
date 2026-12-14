@@ -11,6 +11,8 @@ public final class CompanionSession {
     }
 
     public private(set) var store: any CompanionStore
+    @ObservationIgnored private nonisolated let storeLock = NSLock()
+    @ObservationIgnored private nonisolated(unsafe) var latestStore: any CompanionStore
     public private(set) var mode: Mode = .loading
     public private(set) var status: SyncStatus = .unpaired
     public private(set) var pairedMac: PairedMac?
@@ -32,6 +34,11 @@ public final class CompanionSession {
 
     public init(store: any CompanionStore) {
         self.store = store
+        self.latestStore = store
+    }
+
+    public nonisolated var backgroundStore: any CompanionStore {
+        storeLock.withLock { latestStore }
     }
 
     public var referenceDate: Date {
@@ -81,6 +88,7 @@ public final class CompanionSession {
 
     public func replaceStore(_ store: any CompanionStore) async {
         self.store = store
+        storeLock.withLock { latestStore = store }
         await refresh()
     }
 
@@ -99,8 +107,8 @@ public final class CompanionSession {
             macUnreachable = true
             status = (try? await store.status()) ?? status
         } catch CompanionStoreError.revoked {
-            notice = CompanionStoreError.revoked.errorDescription
-            await refresh()
+            await handleRevoked()
+        } catch is CancellationError {
         } catch {
             lastSyncError = error.localizedDescription
         }
@@ -108,6 +116,11 @@ public final class CompanionSession {
         guard synced else { return }
         Task { await uploadRecordings() }
         await answerQueuedQuestions(addresses: addresses)
+    }
+
+    public func handleRevoked() async {
+        notice = CompanionStoreError.revoked.errorDescription
+        await refresh()
     }
 
     private func answerQueuedQuestions(addresses: [String]) async {
@@ -118,8 +131,15 @@ public final class CompanionSession {
         for request in queued where !askingIDs.contains(request.requestId) {
             askingIDs.insert(request.requestId)
             defer { askingIDs.remove(request.requestId) }
-            guard let result = try? await store.ask(request, extraAddresses: addresses, onDelta: { _ in }) else { break }
-            onQueuedAnswer(request, result)
+            do {
+                let result = try await store.ask(request, extraAddresses: addresses, onDelta: { _ in })
+                onQueuedAnswer(request, result)
+            } catch CompanionStoreError.revoked {
+                await handleRevoked()
+                return
+            } catch {
+                break
+            }
         }
         revision += 1
     }
@@ -144,8 +164,7 @@ public final class CompanionSession {
             }
             uploaded = report.uploaded
         } catch CompanionStoreError.revoked {
-            notice = CompanionStoreError.revoked.errorDescription
-            await refresh()
+            await handleRevoked()
             return
         } catch {
         }

@@ -3,6 +3,48 @@ import XCTest
 
 final class LlamaServerTests: XCTestCase {
 
+    func testBundledUnifiedAutocompletePrewarmsAndStreamsWithTheLocalModel() async throws {
+        guard let path = ProcessInfo.processInfo.environment["LOKALBOT_COTYPING_TEST_MODEL"] else {
+            throw XCTSkip("Set LOKALBOT_COTYPING_TEST_MODEL to a local autocomplete model for the bundled runtime replay.")
+        }
+        let model = URL(fileURLWithPath: path)
+        let port = try XCTUnwrap((52_000...58_000).first { LlamaServer.listeningPIDs(onPort: $0).isEmpty })
+        let server = LlamaServer(port: port, contextTokens: 4_096, extraArgs: ["--parallel", "1"],
+                                 role: .cotyping, unifiedSettingLoader: { AppSettings().unifiedInferenceEnabled })
+        defer { Task { await server.stop() } }
+        let broker = InferenceBroker(hooks: [.cotypingServer: .init(
+            ensure: { try await server.ensureRunning(modelAt: $0) },
+            stop: { await server.stop() })])
+        let engine = LeasedTextEngine(
+            base: OpenAICompatibleEngine(baseURL: server.baseURL, model: model.lastPathComponent,
+                                         apiKeyProvider: { await server.authenticationToken() },
+                                         chatDialect: .llamaServer, localServer: server),
+            broker: broker, role: .cotypingServer, modelURL: model, priority: .interactive, purpose: "cotyping")
+        let request = CompletionRequest(
+            prompt: "Hi Mira,\nThank you for sending me the notes from our meeting. I will send the checklist on",
+            maxTokens: 8, temperature: 0, topP: 1, topK: 20, minP: 0, repeatPenalty: 1, seed: 7,
+            stop: ["\n", "."], requiredPrefix: " Thu")
+        try await engine.prewarmAutocomplete(request)
+        let launchedUnified = await server.usesUnifiedRuntime
+        XCTAssertTrue(launchedUnified)
+        let warmed = await server.warmAutocomplete()
+        XCTAssertTrue(warmed)
+        let text = try await engine.completeStreaming(request) { _ in }
+        XCTAssertTrue(text.hasPrefix(" Thu"), text)
+        try await engine.prewarmAutocomplete(nil)
+        let repeated = try await engine.complete(request)
+        XCTAssertEqual(text, repeated)
+        var boundary = request
+        boundary.requiredPrefix = " "
+        boundary.prompt = "Monday, Tuesday, Wednesday,"
+        boundary.checkFirstWord = true
+        let nextWord = try await engine.completeStreaming(boundary) { _ in }
+        XCTAssertTrue(nextWord.lowercased().hasPrefix(" thursday"), nextWord)
+        let stillUnified = await server.usesUnifiedRuntime
+        XCTAssertTrue(stillUnified)
+        await server.stop()
+    }
+
     func testOutputTailSaysWhyAStartFailed() {
         let tail = LlamaServerOutputTail()
         tail.append(Data("0.00.077.101 I llama_model_loader: loaded meta data\n0.00.077.284 E gguf_init_from_reader: failed ".utf8))
@@ -249,5 +291,265 @@ final class LlamaServerTests: XCTestCase {
                 forModelURL: qwen4URL,
                 physicalMemoryBytes: 24 * gib),
             ["--spec-type", "ngram-mod", "--cpu-moe", "--moe-cache-mib", "12800"])
+    }
+
+    func testServerArgumentsPassAPIKeyFileAndKeepSecretOffArgv() {
+        let modelURL = URL(fileURLWithPath: "/models/qwen.gguf")
+        let tokenFile = URL(fileURLWithPath: "/tmp/llama-server-17872.auth-token")
+        let args = LlamaServer.serverArguments(
+            modelURL: modelURL,
+            port: 17_872,
+            contextTokens: 32_768,
+            apiKeyFileURL: tokenFile,
+            extraArgs: ["--parallel", "2"])
+
+        XCTAssertFalse(args.contains("--api-key"))
+        guard let flagIndex = args.firstIndex(of: "--api-key-file") else {
+            return XCTFail("expected --api-key-file in server arguments")
+        }
+        XCTAssertEqual(args[flagIndex + 1], tokenFile.path)
+    }
+
+    func testRestartKeepsTheSessionTokenUsesAPerLaunchKeyFileAndReadsUnifiedSettingOncePerLaunch() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("llama-server-lifecycle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let port = try (52_000...58_000).first(where: { LlamaServer.listeningPIDs(onPort: $0).isEmpty })
+            ?? { throw XCTSkip("No free loopback port available") }()
+        let logFile = tempDir.appendingPathComponent("launches.jsonl")
+        let modelURL = tempDir.appendingPathComponent("fake.gguf")
+        try Data("gguf".utf8).write(to: modelURL)
+        let scriptURL = tempDir.appendingPathComponent("llama-server")
+        let script = """
+        #!/usr/bin/env python3
+        import http.server, json, os, signal, sys
+
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+        args = sys.argv[1:]
+        port = int(args[args.index("--port") + 1])
+        model = args[args.index("-m") + 1]
+        key_file = args[args.index("--api-key-file") + 1]
+        mode = os.stat(key_file).st_mode & 0o777
+        with open(key_file, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+        with open(\(String(reflecting: logFile.path)), "a", encoding="utf-8") as out:
+            out.write(json.dumps({"argv": args, "mode": mode, "token": token}) + "\\n")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def _authorized(self):
+                return self.headers.get("Authorization") == f"Bearer {token}"
+            def do_GET(self):
+                if not self._authorized():
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path == "/health":
+                    body = b'{"status":"ok"}'
+                elif self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": model}]}).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_POST(self):
+                if not self._authorized():
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = json.dumps({"choices": [{"message": {"content": token}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        Server(("127.0.0.1", port), Handler).serve_forever()
+        """
+        try Data(script.utf8).write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let supportDirectory = AppDirectories.localServerSupport
+        let markerFile = LocalLlamaServerAuthentication.markerURL(port: port)
+        let lockFile = markerFile.appendingPathExtension("owner-lock")
+        let staleToken = String(repeating: "f", count: 64)
+        let legacyTokenFile = supportDirectory.appendingPathComponent("llama-server-\(port).auth-token")
+        let exited = Process()
+        exited.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try exited.run()
+        exited.waitUntilExit()
+        let deadOwnerTokenFile = supportDirectory.appendingPathComponent(
+            LlamaServer.authenticationTokenFileName(
+                port: port, ownerPID: exited.processIdentifier, launchID: UUID()))
+        for leftover in [legacyTokenFile, deadOwnerTokenFile] {
+            try PrivateFileWriter.writeAtomically(Data((staleToken + "\n").utf8), to: leftover)
+        }
+        func tokenFiles() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: supportDirectory.path).filter {
+                LlamaServer.authenticationTokenFileOwner(fileName: $0, port: port) != nil
+                    || $0 == legacyTokenFile.lastPathComponent
+            }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: supportDirectory.path)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let settingReads = Counter()
+        let server = LlamaServer(
+            port: port,
+            contextTokens: 512,
+            extraArgs: [],
+            unifiedSettingLoader: {
+                _ = settingReads.increment()
+                return false
+            },
+            binaryProvider: { scriptURL },
+            processPathResolver: { _ in scriptURL.path })
+        defer {
+            Task { await server.stop() }
+            try? FileManager.default.removeItem(at: legacyTokenFile)
+            try? FileManager.default.removeItem(at: deadOwnerTokenFile)
+            try? FileManager.default.removeItem(at: markerFile)
+            try? FileManager.default.removeItem(at: lockFile)
+        }
+
+        let engine = OpenAICompatibleEngine(
+            baseURL: server.baseURL,
+            model: "fake",
+            apiKey: nil,
+            apiKeyProvider: { await server.authenticationToken() },
+            chatDialect: .llamaServer)
+
+        try await server.ensureRunning(modelAt: modelURL)
+        let firstToken = await server.authenticationToken()
+        XCTAssertNotEqual(firstToken, staleToken)
+        XCTAssertEqual(try tokenFiles(), [])
+        let markerAttrs = try FileManager.default.attributesOfItem(atPath: markerFile.path)
+        XCTAssertEqual((markerAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0, 0o600)
+        let directoryAttrs = try FileManager.default.attributesOfItem(atPath: supportDirectory.path)
+        XCTAssertEqual((directoryAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0, 0o700)
+
+        let sessionCapturedEngine = OpenAICompatibleEngine(
+            baseURL: server.baseURL,
+            model: "fake",
+            apiKey: firstToken,
+            chatDialect: .llamaServer)
+
+        for _ in 0..<3 {
+            try await server.ensureRunning(modelAt: modelURL)
+        }
+        XCTAssertEqual(settingReads.count, 1)
+
+        let firstReply = try await engine.generate(system: "s", prompt: "p", context: [])
+        XCTAssertEqual(firstReply, firstToken)
+
+        await server.stop()
+        try await server.ensureRunning(modelAt: modelURL)
+        let secondToken = await server.authenticationToken()
+        XCTAssertEqual(secondToken, firstToken)
+        XCTAssertEqual(settingReads.count, 2)
+        XCTAssertEqual(try tokenFiles(), [])
+
+        let secondReply = try await engine.generate(system: "s", prompt: "p", context: [])
+        XCTAssertEqual(secondReply, firstToken)
+        let replyAfterIdleRestart = try await sessionCapturedEngine.generate(
+            system: "s", prompt: "p", context: [])
+        XCTAssertEqual(replyAfterIdleRestart, firstToken)
+
+        await server.stop()
+
+        let nextProcessServer = LlamaServer(
+            port: port,
+            contextTokens: 512,
+            extraArgs: [],
+            unifiedSettingLoader: { false },
+            binaryProvider: { scriptURL },
+            processPathResolver: { _ in scriptURL.path })
+        let nextProcessToken = await nextProcessServer.authenticationToken()
+        XCTAssertNotEqual(nextProcessToken, firstToken)
+
+        let lines = try String(contentsOf: logFile, encoding: .utf8)
+            .split(separator: "\n")
+            .map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(lines.count, 2)
+        var keyFiles: [String] = []
+        for entry in lines {
+            let argv = try XCTUnwrap(entry["argv"] as? [String])
+            XCTAssertFalse(argv.contains("--api-key"))
+            XCTAssertFalse(argv.contains(firstToken))
+            let flagIndex = try XCTUnwrap(argv.firstIndex(of: "--api-key-file"))
+            let keyFile = URL(fileURLWithPath: argv[flagIndex + 1])
+            XCTAssertEqual(
+                LlamaServer.authenticationTokenFileOwner(fileName: keyFile.lastPathComponent, port: port),
+                getpid())
+            keyFiles.append(keyFile.lastPathComponent)
+            XCTAssertEqual(entry["mode"] as? Int, 0o600)
+            XCTAssertEqual(entry["token"] as? String, firstToken)
+        }
+        XCTAssertEqual(Set(keyFiles).count, 2)
+
+        let failedHelper = tempDir.appendingPathComponent("lokalbot-inferd")
+        let attempts = tempDir.appendingPathComponent("attempts")
+        try Data("#!/bin/sh\necho attempt >> \"$(dirname \"$0\")/attempts\"\nexit 1\n".utf8).write(to: failedHelper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failedHelper.path)
+        try Data().write(to: tempDir.appendingPathComponent("libllama.dylib"))
+        let fallback = LlamaServer(
+            port: port, contextTokens: 512, extraArgs: [], role: .cotyping,
+            environment: ["LOKALBOT_INFERD_PATH": failedHelper.path, "LOKALBOT_INFER_LEGACY": "0"],
+            unifiedSettingLoader: { AppSettings().unifiedInferenceEnabled },
+            binaryProvider: { scriptURL },
+            processPathResolver: { _ in scriptURL.path })
+        defer { Task { await fallback.stop() } }
+        let originalToken = await fallback.authenticationToken()
+        for _ in 0..<3 {
+            try await fallback.ensureRunning(modelAt: modelURL)
+        }
+        let activeUnified = await fallback.usesUnifiedRuntime
+        let fallbackToken = await fallback.authenticationToken()
+        XCTAssertFalse(activeUnified)
+        let legacy = fallback.usesLegacyTextRuntime
+        XCTAssertTrue(legacy)
+        XCTAssertEqual(try String(contentsOf: attempts, encoding: .utf8), "attempt\n")
+        XCTAssertEqual(originalToken, fallbackToken)
+        XCTAssertEqual(try tokenFiles(), [])
+        await fallback.stop()
+        try await fallback.ensureRunning(modelAt: modelURL)
+        XCTAssertEqual(try String(contentsOf: attempts, encoding: .utf8), "attempt\n")
+        await fallback.stop()
+        let other = tempDir.appendingPathComponent("other.gguf")
+        try Data("gguf".utf8).write(to: other)
+        try await fallback.ensureRunning(modelAt: other)
+        XCTAssertEqual(try String(contentsOf: attempts, encoding: .utf8), "attempt\nattempt\n")
+        await fallback.resetRuntimePreference()
+        XCTAssertFalse(fallback.usesLegacyTextRuntime)
+        try await fallback.ensureRunning(modelAt: other)
+        XCTAssertEqual(try String(contentsOf: attempts, encoding: .utf8), "attempt\nattempt\nattempt\n")
+        await fallback.stop()
     }
 }

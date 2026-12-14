@@ -15,9 +15,7 @@ use lokalbot_core::Settings;
 use lokalbot_core::settings::{GenerationBudget, SummarizerBackend};
 use lokalbot_engine::{ModelCheckStatus, ModelRole};
 
-use super::models::{
-    self, ModelsPage, Preset, RUNTIME_ID, model_bytes, model_name, models_in_use, size_label,
-};
+use super::models::{self, ModelsPage, Preset, RUNTIME_ID, model_bytes, model_name, size_label};
 use super::status::{self, ModelInfo, ModelState, Role};
 use super::{Section, SettingsPage};
 use crate::state::{AppEvent, DownloadProgress};
@@ -1038,22 +1036,41 @@ impl SettingsPage {
         let selected_unified = !legacy_forced
             && binary_available
             && (env_unified || settings.unified_inference_enabled);
-        let pending_switch = cx
+        let statuses = cx
             .try_global::<crate::bridge::EngineHandle>()
-            .is_some_and(|engine| {
-                engine.0.runtime().statuses().iter().any(|status| {
-                    status.running
-                        && lokalbot_ai::runtime::inferd::cli_role_name(status.role).is_some()
-                        && status.unified != selected_unified
-                })
+            .map(|engine| engine.0.runtime().statuses())
+            .unwrap_or_default();
+        let fallbacks = statuses
+            .iter()
+            .filter(|status| selected_unified && status.unified_fallback)
+            .filter_map(|status| match status.role {
+                lokalbot_ai::runtime::Role::Main => Some(lokalbot_i18n::tr("Think")),
+                lokalbot_ai::runtime::Role::Embedder => Some(lokalbot_i18n::tr("Search")),
+                lokalbot_ai::runtime::Role::Autocomplete => Some(lokalbot_i18n::tr("Autocomplete")),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let status_line = if fallbacks.is_empty() {
+            let pending_switch = statuses.iter().any(|status| {
+                status.running
+                    && lokalbot_ai::runtime::inferd::cli_role_name(status.role).is_some()
+                    && status.unified != selected_unified
             });
-        let status_line = unified_inference_status_text(
-            legacy_forced,
-            env_unified,
-            binary_available,
-            settings.unified_inference_enabled,
-            pending_switch,
-        );
+            unified_inference_status_text(
+                legacy_forced,
+                env_unified,
+                binary_available,
+                settings.unified_inference_enabled,
+                pending_switch,
+            )
+            .to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                fallbacks.join(", "),
+                lokalbot_i18n::tr("Active runtime: legacy llama-server.")
+            )
+        };
         let detail = format!(
             "{} {}",
             lokalbot_i18n::tr(
@@ -1263,12 +1280,13 @@ impl SettingsPage {
 
     pub(super) fn downloaded_models_page(&mut self, cx: &mut Context<Self>) -> Vec<Section> {
         let lb = cx.lb().clone();
-        let (settings, status, downloads) = {
+        let (settings, status, downloads, paths) = {
             let data = self.data.read(cx);
             (
                 data.settings.clone(),
                 data.models.clone(),
                 data.downloads.clone(),
+                data.library.paths().clone(),
             )
         };
         let page = cx.entity();
@@ -1284,7 +1302,6 @@ impl SettingsPage {
             },
             cx,
         ));
-        let in_use = models_in_use(&settings);
         let mut ids: Vec<String> = status
             .installed
             .iter()
@@ -1293,6 +1310,13 @@ impl SettingsPage {
             })
             .cloned()
             .collect();
+        for entry in lokalbot_ai::catalog::all_entries() {
+            if !ids.iter().any(|id| id == entry.id)
+                && lokalbot_ai::catalog::has_any_local_files(&paths, entry)
+            {
+                ids.push(entry.id.to_string());
+            }
+        }
         for id in downloads.keys() {
             if !ids.contains(id)
                 && id.as_str() != RUNTIME_ID
@@ -1336,11 +1360,17 @@ impl SettingsPage {
         }
         for id in &ids {
             let progress = downloads.get(id);
-            let used = in_use.contains(id);
+            let uses = models::model_uses(&settings, id);
+            let usage_label = if uses.is_empty() {
+                lokalbot_i18n::tr("Not used by your current settings").to_string()
+            } else {
+                uses.join(", ")
+            };
             let detail = format!(
-                "{} · {}",
+                "{} · {} · {}",
                 models::model_purpose(id),
-                size_label(model_bytes(id, &settings))
+                size_label(model_bytes(id, &settings)),
+                usage_label
             );
             let data = self.data.clone();
             let target = id.clone();
@@ -1381,7 +1411,7 @@ impl SettingsPage {
                     .outline()
                     .small()
                     .label(lokalbot_i18n::tr("Remove…"))
-                    .disabled(used || self.models.setup.is_switching())
+                    .disabled(self.models.setup.is_switching())
                     .on_click(move |_, window, cx| {
                         models::confirm_remove(data.clone(), target.clone(), window, cx)
                     })
@@ -1411,12 +1441,6 @@ impl SettingsPage {
                                         .child(model_name(id)),
                                 )
                                 .child(settings_row::help(detail, cx))
-                                .when(!used && progress.is_none(), |this| {
-                                    this.child(settings_row::help(
-                                        lokalbot_i18n::tr("Not used by your current settings"),
-                                        cx,
-                                    ))
-                                })
                                 .when_some(error, |this, error| {
                                     this.child(
                                         div()
@@ -1432,9 +1456,12 @@ impl SettingsPage {
                 ),
             );
         }
-        let unused = models::unused_models(&settings, &status.installed);
-        if !unused.is_empty() {
-            let total: u64 = unused.iter().map(|id| model_bytes(id, &settings)).sum();
+        let total: u64 = ids
+            .iter()
+            .filter(|id| !downloads.contains_key(*id))
+            .map(|id| model_bytes(id, &settings))
+            .sum();
+        if total > 0 {
             list = list.row(
                 "settings.unusedModelsHelp",
                 settings_row::content_row(

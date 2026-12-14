@@ -63,18 +63,27 @@ final class ThinkExecution {
             } else {
                 projectorURL = nil
             }
-            let authenticationToken = includingCredentials ? await server.authenticationToken() : nil
             let support = ReasoningSupport.known(provider: .builtIn, model: entry.id)
+            let tokenProvider: (@Sendable () async -> String?)?
+            if includingCredentials {
+                tokenProvider = { () async -> String? in
+                    await server.authenticationToken()
+                }
+            } else {
+                tokenProvider = nil
+            }
             let engine = OpenAICompatibleEngine(
                 baseURL: server.baseURL,
                 model: entry.id,
-                apiKey: authenticationToken,
+                apiKey: nil,
+                apiKeyProvider: tokenProvider,
                 extraBody: MainLLMRuntimePolicy.requestOverrides(for: entry.id),
                 chatDialect: .llamaServer,
                 reasoningLevel: settings.thinkReasoningLevel,
                 reasoningSupport: support,
                 displayNameOverride: "Built-in — \(entry.displayName)",
-                visionSupported: projectorURL != nil)
+                visionSupported: projectorURL != nil,
+                localServer: server)
             guard let role = server.role.flatMap(InferenceRole.init(serverRole:)) else {
                 try await server.ensureRunning(modelAt: modelURL, projectorAt: projectorURL)
                 return engine

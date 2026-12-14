@@ -87,7 +87,7 @@ enum ParallelRangeDownloader {
 
     static func download(
         from url: URL,
-        session: URLSession,
+        session: URLSession = DownloadURLSession.shared,
         partSize: Int64 = defaultPartSize,
         maxConcurrentParts: Int = defaultMaxConcurrentParts,
         minimumRangedBytes: Int64 = ParallelRangeDownloader.minimumAcceleratedSize,
@@ -112,6 +112,16 @@ enum ParallelRangeDownloader {
 
     static func stashPartialURL(for url: URL, in stashDirectory: URL) -> URL {
         stashDirectory.appendingPathComponent("LokalBot-resume-\(stashName(for: url)).partial")
+    }
+
+    static func stashManifestURL(for url: URL, in stashDirectory: URL) -> URL {
+        stashDirectory.appendingPathComponent("LokalBot-resume-\(stashName(for: url)).json")
+    }
+
+    static func removeStashedDownload(for url: URL, in stashDirectory: URL,
+                                      fileManager: FileManager = .default) {
+        try? fileManager.removeItem(at: stashPartialURL(for: url, in: stashDirectory))
+        try? fileManager.removeItem(at: stashManifestURL(for: url, in: stashDirectory))
     }
 
     static func stashedByteCount(for url: URL, stashDirectory: URL) -> Int64 {
@@ -208,7 +218,14 @@ enum ParallelRangeDownloader {
         request.setValue(AppIdentifiers.bundleID, forHTTPHeaderField: "User-Agent")
 
         progress(.init(bytesWritten: 0, totalBytes: -1))
-        let (temporary, response) = try await session.download(for: request)
+        let (temporary, response) = try await session.download(
+            for: request, delegate: DownloadURLSession.redirectGuard)
+        var moved = false
+        defer {
+            if !moved {
+                try? FileManager.default.removeItem(at: temporary)
+            }
+        }
         guard let http = response as? HTTPURLResponse else {
             throw DownloadError.invalidResponse
         }
@@ -218,7 +235,6 @@ enum ParallelRangeDownloader {
         let expectedBytes = parseContentLength(http)
         let actualBytes = fileSize(temporary)
         if expectedBytes > 0, actualBytes != expectedBytes {
-            try? FileManager.default.removeItem(at: temporary)
             throw DownloadError.assemblySizeMismatch(
                 expected: expectedBytes, actual: actualBytes)
         }
@@ -228,6 +244,7 @@ enum ParallelRangeDownloader {
             .appendingPathComponent("LokalBot-download-\(UUID().uuidString)", isDirectory: false)
         try? fileManager.removeItem(at: destination)
         try fileManager.moveItem(at: temporary, to: destination)
+        moved = true
         progress(.init(bytesWritten: actualBytes, totalBytes: max(expectedBytes, actualBytes)))
         return destination
     }
@@ -245,7 +262,8 @@ enum ParallelRangeDownloader {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(AppIdentifiers.bundleID, forHTTPHeaderField: "User-Agent")
 
-        let (_, response) = try await session.data(for: request)
+        let (_, response) = try await session.data(
+            for: request, delegate: DownloadURLSession.redirectGuard)
         guard let http = response as? HTTPURLResponse else {
             throw DownloadError.invalidResponse
         }
@@ -447,7 +465,7 @@ enum ParallelRangeDownloader {
             newRequest request: URLRequest,
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
-            completionHandler(ModelDownloadManager.allowsRedirect(to: request.url) ? request : nil)
+            completionHandler(DownloadURLSession.allowsRedirect(to: request.url) ? request : nil)
         }
 
         func urlSession(

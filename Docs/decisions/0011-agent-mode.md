@@ -11,7 +11,7 @@ Agent Mode runs the pi coding agent on Bun inside LokalBot, so a model can read 
 
 ### Setup assembles the runtime in staging and swaps it in only after every digest matches
 
-Setup downloads and verifies Bun, then installs pi from the public npm registry with the frozen lockfile bundled in the app. Everything is assembled in a staging folder and swapped into place only after every digest matched, so a failed setup leaves nothing half-written. The package install uses a private cache inside staging, so nothing lands in the user's `~/.bun` and no stale cache entry can stand in for a download (the lockfile's integrity hashes are still checked).
+Setup downloads and verifies Bun, then installs pi from the public npm registry with the frozen lockfile bundled in the app. Everything is assembled in a staging folder and swapped into place only after every digest matched, so a failed setup leaves nothing half-written. The package install uses a private cache inside staging (`BUN_INSTALL_CACHE_DIR`, with `BUN_NO_UPDATE_NOTIFIER=1`), so nothing lands in the user's `~/.bun` and no stale cache entry can stand in for a download (the lockfile's integrity hashes are still checked). On macOS, archive extraction, package installation, SHA-256 tree hashing, assembly, and replacement run off `@MainActor` on a dedicated utility queue with cancellation and process timeouts (120 s for archive extraction, 600 s for `bun install`), and existing installs are swapped with `FileManager.replaceItemAt` so `root` is never removed before its replacement is in place.
 
 Where: `LokalBot/Agent/AgentRuntimeInstaller.swift`, `LinuxWindows/crates/lokalbot-agent/src/install.rs` (`package_install_command`).
 
@@ -93,9 +93,15 @@ Where: `LinuxWindows/crates/lokalbot-agent/resources/lokalbot-extension/index.ts
 
 ### Paths are canonicalized through the nearest existing ancestor, and dangling links fail closed
 
-Symlinks are resolved through the nearest existing ancestor and any not-yet-created suffix is appended, so a path through a symlink cannot escape because its last component does not exist yet, and a symlinked parent cannot turn an apparently local write into an external one. A dangling link stops the walk and fails closed. The Mac host uses the same rule as the bundled extension.
+The macOS and Windows/Linux hosts resolve a path component by component with `lstat` / `symlink_metadata` and `realpath` / `dunce::canonicalize` through the existing prefix and append any not-yet-created suffix, so a path through a symlink cannot escape because its last component does not exist yet, a symlinked parent cannot turn an apparently local write into an external one, and `..` cannot collapse lexically past a symlink. A dangling link, symlink loop, `..` past a missing component, or non-`ENOENT` stat error stops the hosts' walk and fails closed. The bundled extension does not do that walk: it first normalizes the path lexically with `path.resolve`, as pi does before it opens the file, so `missing/../file` and `link/../file` are checked as `file`, which is the file pi opens. It then resolves the normalized path with `realpathSync`, or through its nearest existing ancestor when the tail does not exist yet, and a dangling link, symlink loop or non-`ENOENT` stat error fails closed. The path in the approval payload therefore never contains `..`. The extension never falls back to `requestedPath` in `approvalPayload` when canonicalization fails, and blocks unresolved file operations before prompting. Both hosts also decline a file request with an absent or unresolvable target, including in `ApproveReadsAndEdits` and `FullAccess`.
 
-Where: `LokalBot/Resources/pi/lokalbot-extension/index.ts` (`canonicalize`), `LinuxWindows/crates/lokalbot-agent/resources/lokalbot-extension/index.ts` (`canonicalize`), `LokalBot/Agent/AgentApprovalPolicy.swift` (`AgentApprovalPolicy.canonicalFileURL`).
+Where: `LokalBot/Resources/pi/lokalbot-extension/index.ts` (`canonicalize`, `approvalPath`), `LinuxWindows/crates/lokalbot-agent/resources/lokalbot-extension/index.ts` (`canonicalize`, `approvalPath`), `LokalBot/Agent/AgentApprovalPolicy.swift` (`AgentApprovalPolicy.canonicalFileURL`, `AgentApprovalPolicy.verdict`), `LinuxWindows/crates/lokalbot-agent/src/policy.rs` (`canonical_path`, `ApprovalPolicy::verdict`).
+
+### Sensitive workspace paths ask on writes and edits too
+
+Private keys, credential files and sensitive directories (`.ssh`, `.aws`, `.gnupg`) inside the selected workspace still ask in `ApproveReadsAndEdits` for `write` and `edit` as well as `read`, and `canPersistApproval` / `can_persist_approval` rejects them so session-scoped or automation file grants cannot auto-approve overwriting or creating sensitive files. When a link with a sensitive name points to an ordinary file, inside or outside the workspace, the extension keeps the requested sensitive path in the approval payload for `read`, `write` and `edit`. The hosts check that name and canonicalize it themselves for the outside-workspace and private-data checks, so the request still asks and an outside target still counts as outside. Sending the canonical path of an outside target instead would drop the sensitive name, and `ApproveReads` allows reads of ordinary files outside the workspace without asking. Only a target inside LokalBot's private data is sent as its canonical path, which asks as protected.
+
+Where: `LokalBot/Agent/AgentApprovalPolicy.swift` (`AgentApprovalPolicy.verdict`, `AgentApprovalPolicy.canPersistApproval`), `LinuxWindows/crates/lokalbot-agent/src/policy.rs` (`ApprovalPolicy::verdict`, `ApprovalPolicy::can_persist_approval`), `LokalBot/Resources/pi/lokalbot-extension/index.ts` (`approvalPath`), `LinuxWindows/crates/lokalbot-agent/resources/lokalbot-extension/index.ts` (`approvalPath`).
 
 ### Relative tool paths resolve against the session's saved folder
 
@@ -240,6 +246,12 @@ Where: `LokalBot/Agent/ChatGPTPlanRelay.swift` (`ChatGPTPlanRelayPolicy.shouldRe
 pi's RPC framing (`docs/rpc.md`, "Framing") makes LF (0x0A) the only record delimiter, strips one trailing CR, and never splits on U+2028 or U+2029 inside JSON strings. So the splitter works on raw bytes, and the process reader never uses a string-based line reader.
 
 Where: `LokalBot/Agent/PiJSONLFrameSplitter.swift` (`PiJSONLFrameSplitter`), `LinuxWindows/crates/lokalbot-agent/src/frame.rs`, `LokalBotTests/Agent/PiJSONLFrameSplitterTests.swift` (`PiJSONLFrameSplitterTests`).
+
+### The final pi error is available when the session ends
+
+The Mac drains stderr in order before finishing the RPC line stream. Otherwise a short-lived process can exit before its final error reaches the session. As on Windows and Linux, the reader stops accepting new stderr data 500 ms after exit so an inherited pipe cannot hold the session open indefinitely.
+
+Where: `LokalBot/Agent/PiProcess.swift`, `LokalBotTests/Agent/PiProcessTests.swift`.
 
 ### Nothing started for pi outlives LokalBot
 

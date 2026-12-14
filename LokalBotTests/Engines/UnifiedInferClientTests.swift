@@ -23,18 +23,18 @@ final class UnifiedInferClientTests: XCTestCase {
         ], settingEnabled: true))
     }
 
-    func testAppSettingsPersistsUnifiedInferenceToggleAndDefaultsOff() throws {
-        XCTAssertFalse(AppSettings().unifiedInferenceEnabled)
+    func testAppSettingsPersistsUnifiedInferenceToggleAndDefaultsOn() throws {
+        XCTAssertTrue(AppSettings().unifiedInferenceEnabled)
         var settings = AppSettings()
-        settings.unifiedInferenceEnabled = true
+        settings.unifiedInferenceEnabled = false
         let encoded = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(AppSettings.self, from: encoded)
-        XCTAssertTrue(decoded.unifiedInferenceEnabled)
+        XCTAssertFalse(decoded.unifiedInferenceEnabled)
         let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-        XCTAssertFalse(legacyDecoded.unifiedInferenceEnabled)
+        XCTAssertTrue(legacyDecoded.unifiedInferenceEnabled)
     }
 
-    func testLaunchPlanRequiresUnifiedOptInMainRoleAndExecutables() throws {
+    func testLaunchPlanHonorsPreferenceRoleAndExecutables() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("unified-plan-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -49,6 +49,8 @@ final class UnifiedInferClientTests: XCTestCase {
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: inferdBin.path)
 
+        let tokenFile = dir.appendingPathComponent("llama-server-17872.auth-token")
+
         XCTAssertNil(UnifiedInferMode.launchPlan(
             role: .main,
             llamaServerBinary: llamaBin,
@@ -56,7 +58,7 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_872,
             contextTokens: 32_768,
-            authenticationToken: "tok",
+            authenticationTokenFileURL: tokenFile,
             environment: ["LOKALBOT_INFERD_PATH": inferdBin.path],
             settingEnabled: false,
             bundleHelpersURL: nil,
@@ -69,7 +71,7 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_872,
             contextTokens: 32_768,
-            authenticationToken: "tok-setting",
+            authenticationTokenFileURL: tokenFile,
             environment: ["LOKALBOT_INFERD_PATH": inferdBin.path],
             settingEnabled: true,
             bundleHelpersURL: nil,
@@ -88,7 +90,7 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_875,
             contextTokens: 2_048,
-            authenticationToken: "tok",
+            authenticationTokenFileURL: tokenFile,
             environment: env,
             bundleHelpersURL: nil,
             supportDirectory: dir))
@@ -100,7 +102,7 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: modelURL,
             port: 17_872,
             contextTokens: 32_768,
-            authenticationToken: "tok",
+            authenticationTokenFileURL: tokenFile,
             environment: env,
             bundleHelpersURL: nil,
             supportDirectory: dir))
@@ -112,12 +114,13 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_872,
             contextTokens: 32_768,
-            authenticationToken: "tok-secret",
+            authenticationTokenFileURL: tokenFile,
             physicalMemoryBytes: 48 * 1_073_741_824,
             environment: env,
             bundleHelpersURL: nil,
             supportDirectory: dir))
         XCTAssertEqual(plan.executableURL, inferdBin)
+        XCTAssertEqual(plan.tokenFileURL, tokenFile)
         XCTAssertTrue(plan.arguments.contains("--http-port"))
         XCTAssertTrue(plan.arguments.contains("17872"))
         XCTAssertTrue(plan.arguments.contains("--model"))
@@ -129,8 +132,9 @@ final class UnifiedInferClientTests: XCTestCase {
         XCTAssertTrue(plan.arguments.contains("think"))
         XCTAssertTrue(plan.arguments.contains("--ram-mib"))
         XCTAssertTrue(plan.arguments.contains("49152"))
-        XCTAssertTrue(plan.arguments.contains("--token"))
-        XCTAssertTrue(plan.arguments.contains("tok-secret"))
+        XCTAssertTrue(plan.arguments.contains("--token-file"))
+        XCTAssertTrue(plan.arguments.contains(tokenFile.path))
+        XCTAssertFalse(plan.arguments.contains("--token"))
         XCTAssertEqual(plan.environmentAdditions["DYLD_LIBRARY_PATH"], dir.path)
 
         let customModel = dir.appendingPathComponent("custom-local-model.gguf")
@@ -142,7 +146,7 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_872,
             contextTokens: 32_768,
-            authenticationToken: "tok-custom",
+            authenticationTokenFileURL: tokenFile,
             environment: env,
             bundleHelpersURL: nil,
             supportDirectory: dir))
@@ -155,11 +159,18 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_874,
             contextTokens: 4_096,
-            authenticationToken: "tok-auto",
+            authenticationTokenFileURL: tokenFile,
             environment: env,
             bundleHelpersURL: nil,
             supportDirectory: dir))
         XCTAssertTrue(autoPlan.arguments.contains("autocomplete"))
+        #if arch(arm64)
+        XCTAssertEqual(autoPlan.environmentAdditions["LLAMA_KV_ROWS_DISABLE"], "1")
+        #else
+        XCTAssertNil(autoPlan.environmentAdditions["LLAMA_KV_ROWS_DISABLE"])
+        #endif
+        XCTAssertEqual(autoPlan.environmentAdditions["DYLD_LIBRARY_PATH"], dir.path)
+        XCTAssertNil(plan.environmentAdditions["LLAMA_KV_ROWS_DISABLE"])
 
         let embPlan = try XCTUnwrap(UnifiedInferMode.launchPlan(
             role: .embedder,
@@ -168,11 +179,12 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_873,
             contextTokens: 2_048,
-            authenticationToken: "tok-emb",
+            authenticationTokenFileURL: tokenFile,
             environment: env,
             bundleHelpersURL: nil,
             supportDirectory: dir))
         XCTAssertTrue(embPlan.arguments.contains("embedder"))
+        XCTAssertNil(embPlan.environmentAdditions["LLAMA_KV_ROWS_DISABLE"])
 
         let qwen4Shard = dir.appendingPathComponent("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
         try Data("#!/bin/sh\n".utf8).write(to: qwen4Shard)
@@ -183,13 +195,32 @@ final class UnifiedInferClientTests: XCTestCase {
             projectorURL: nil,
             port: 17_872,
             contextTokens: 32_768,
-            authenticationToken: "tok-qwen4",
+            authenticationTokenFileURL: tokenFile,
             physicalMemoryBytes: 24 * 1_073_741_824,
             environment: env,
             bundleHelpersURL: nil,
             supportDirectory: dir))
         XCTAssertTrue(qwen4Plan.arguments.contains("qwen4-35b-a3b"))
         XCTAssertFalse(qwen4Plan.arguments.contains("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"))
+    }
+
+    func testIsUnifiedEnabledSkipsSettingEvaluationWhenEnvironmentDecides() {
+        var reads = 0
+        func readSetting() -> Bool {
+            reads += 1
+            return false
+        }
+        XCTAssertFalse(UnifiedInferMode.isUnifiedEnabled(
+            environment: ["LOKALBOT_INFER_LEGACY": "1"],
+            settingEnabled: readSetting()))
+        XCTAssertTrue(UnifiedInferMode.isUnifiedEnabled(
+            environment: ["LOKALBOT_INFER_UNIFIED": "1"],
+            settingEnabled: readSetting()))
+        XCTAssertEqual(reads, 0)
+        XCTAssertFalse(UnifiedInferMode.isUnifiedEnabled(
+            environment: [:],
+            settingEnabled: readSetting()))
+        XCTAssertEqual(reads, 1)
     }
 
     func testDaemonMarkerDecodesCamelCaseJSONAndBuildsLoopbackURL() throws {

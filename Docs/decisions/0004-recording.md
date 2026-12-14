@@ -9,11 +9,23 @@ Recording captures a meeting as two tracks, the user's microphone and the call's
 
 ## Starting, stopping and quitting
 
+### Audio-based starts use a configurable confirmation window
+
+The 12-second default filters out short sounds from apps that carry calls and notifications. Desktop users can adjust it from 3 to 30 seconds. A shorter window can start more recordings, so a change that lowers it through app control requires approval. The setting is independent of audio source binding, stop timing, and the in-call controls used to verify known browser meetings.
+
+Where: `LokalBot/Services/Recording/MeetingDetector.swift` and `LinuxWindows/crates/lokalbot-platform/src/meeting/mod.rs`.
+
 ### Only the instance holding the library lock closes crash-left recordings, before its engine starts
 
 A crash or power loss leaves `meta.json` without `endedAt`, so the meeting would stay "recording" for good: processing skips live meetings and the player refuses them. At launch, as the macOS app does when it loads a library, each one ends at its audio's last write, or where its longest track ends if that is later, once the WAV headers are repaired, and is queued the way a stopped recording is. Only the instance that holds the library's single-instance lock may do this, and only before its engine starts processing, so a recording that is still running is never closed.
 
 Where: `LinuxWindows/crates/lokalbot-app/src/main.rs` (`main`), `LinuxWindows/crates/lokalbot-engine/src/recording.rs` (`recover_unfinished_recordings`).
+
+### macOS skips active recordings during library scans and keeps import planning read-only
+
+On macOS, `StorageManager.loadMeetings()` can run while a recording or merge is in progress (for example during background library load or reloads), and external import planning (`meetings.import` with `dryRun: true`) previously called it too. Active writers (`RecordingController` until finalization saves `endedAt`, and `MeetingMergeService` while writing a merged folder) hold a `StorageManager.ActiveMeetingLease` backed by an in-process registry plus an `O_CLOEXEC` exclusive `flock` on the meeting folder, and open `AudioRecoveryJournal` instances hold an in-process registry plus `O_CLOEXEC` `flock` on their `.recovery` directory. `AudioRecoveryJournal.recover()` returns `nil` while a journal is active, and `StorageManager.loadMeetings()` leaves active meetings untouched (no recovery, no synthetic `endedAt`, no metadata writes). Because the kernel releases `flock` on crash or power loss and creates no extra files inside the meeting folder, crashed recordings still recover on the next launch. External import planning and deduplication read the library through read-only `SessionLookup.loadAllMeetings` so `dryRun: true` and imports never recover or mutate existing meetings.
+
+Where: `LokalBot/Services/Storage/StorageManager.swift` (`ActiveMeetingLease`, `isActiveMeeting`, `loadMeetings`), `LokalBot/Services/Audio/AudioRecoveryJournal.swift` (`isActive`, `recover`), `LokalBot/Services/Recording/RecordingController.swift`, `LokalBot/Services/Meetings/MeetingMergeService.swift`, `LokalBot/Services/Meetings/AppState+MeetingImport.swift`, `LokalBotTests/Services/Storage/StorageManagerTests.swift`, `LokalBotTests/Services/Audio/AudioRecoveryJournalTests.swift`, `LokalBotTests/Services/AppControl/MeetingImportFlowTests.swift`.
 
 ### Every exit saves the recording before the app quits
 
