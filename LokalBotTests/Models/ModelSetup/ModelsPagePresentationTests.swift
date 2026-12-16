@@ -5,10 +5,16 @@ import XCTest
 final class ModelsPagePresentationTests: XCTestCase {
     private func text(_ text: SettingsText) -> String { text.string { $0 } }
 
+    private func downloadableSettings() -> AppSettings {
+        var settings = AppSettings()
+        settings.transcriptionModel = .qwenASR17BLokalBotV3
+        return settings
+    }
+
     private func presentation(_ change: (inout AppSettings) -> Void = { _ in },
                               statuses: [ModelRole: ModelRoleStatus] = [:],
                               checks: ModelCheckSummary = .init()) -> ModelsPagePresentation {
-        var settings = AppSettings()
+        var settings = downloadableSettings()
         change(&settings)
         return ModelsPagePresentation(settings: settings, statuses: statuses, checks: checks)
     }
@@ -27,8 +33,9 @@ final class ModelsPagePresentationTests: XCTestCase {
         XCTAssertEqual(text(think.placeText), "On this Mac · \(SettingsStatus.size(try XCTUnwrap(entry.sizeBytes)))")
 
         let transcribe = try XCTUnwrap(page.row(.transcribe))
+        let base = downloadableSettings()
         let estimate = try XCTUnwrap(ModelSettingsPresentation.estimatedTranscriptionBytes(
-            AppSettings().transcriptionModel, granite: AppSettings().graniteSpeechModel))
+            base.transcriptionModel, granite: base.graniteSpeechModel))
         XCTAssertTrue(transcribe.sizeIsEstimate)
         XCTAssertEqual(text(transcribe.placeText), "On this Mac · about \(SettingsStatus.size(estimate))")
         XCTAssertEqual(transcribe.job, "Turns meeting audio and dictation into text")
@@ -50,6 +57,34 @@ final class ModelsPagePresentationTests: XCTestCase {
             { $0.transcriptionModel = .appleSpeech },
             statuses: [.transcribe: .unavailable])
         XCTAssertEqual(unavailable.row(.transcribe)?.chip, .notSetUp)
+    }
+
+    func testSpeechRuntimeRowReadsAsOnThisMacWithNoDownloadSize() throws {
+        let ready = presentation(
+            { $0.transcriptionModel = .speechRuntime },
+            statuses: [.transcribe: .ready])
+        let row = try XCTUnwrap(ready.row(.transcribe))
+        XCTAssertEqual(row.name, "Speech Runtime — Parakeet Ultra")
+        XCTAssertEqual(row.place, .thisMac)
+        XCTAssertNil(row.bytes)
+        XCTAssertEqual(text(row.placeText), "On this Mac")
+        XCTAssertEqual(row.chip, .ready)
+
+        let unavailable = presentation(
+            { $0.transcriptionModel = .speechRuntime },
+            statuses: [.transcribe: .unavailable])
+        XCTAssertEqual(unavailable.row(.transcribe)?.chip, .notSetUp)
+    }
+
+    func testTheDefaultModelSetWeighsWhatItDownloads() throws {
+        let settings = AppSettings()
+        let page = ModelsPagePresentation(settings: settings, statuses: [:])
+        XCTAssertEqual(page.modelSet, .recommended)
+        XCTAssertNil(page.row(.transcribe)?.bytes)
+        let bytes = try XCTUnwrap(ModelsPagePresentation.bytes(of: .recommended, settings: settings))
+        XCTAssertEqual(bytes, try XCTUnwrap(page.row(.think)?.bytes) + (page.row(.autocomplete)?.bytes ?? 0))
+        XCTAssertEqual(text(page.modelSetHelp),
+                       "\(ModelStackPreset.recommended.subtitle) \(SettingsStatus.size(bytes)) in all.")
     }
 
     func testRowSizesMatchTheDownloadPlan() {

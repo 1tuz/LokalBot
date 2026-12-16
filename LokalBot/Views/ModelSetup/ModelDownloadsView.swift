@@ -120,6 +120,7 @@ struct ModelDownloadsView: View {
     private var transcriptionChoices: [TranscriptionModelChoice] {
         TranscriptionModelChoice.allCases.filter { choice in
             !choice.isRemote
+                && choice != .speechRuntime
                 && (!choice.isBuiltInSystem
                     || roles.transcriptionPreparations[choice.id] != nil
                     || roles.transcriptionErrors[choice.id] != nil)

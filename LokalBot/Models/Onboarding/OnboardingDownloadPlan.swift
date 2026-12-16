@@ -198,6 +198,7 @@ struct OnboardingDownloadPlan: Equatable, Sendable {
             name = settings.transcriptionModelDisplayName
             downloads = !settings.transcriptionModel.isRemote
                 && settings.transcriptionModel != .funASRNano
+                && settings.transcriptionModel != .speechRuntime
                 && !settings.transcriptionModel.isBuiltInSystem
             bytes = downloads ? ModelSettingsPresentation.estimatedTranscriptionBytes(
                 settings.transcriptionModel, granite: settings.graniteSpeechModel) : nil

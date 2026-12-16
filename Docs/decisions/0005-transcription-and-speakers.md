@@ -65,6 +65,12 @@ Swift actors are reentrant at every `await`, so a `guard model == nil` does not 
 
 Where: `LokalBot/Engines/TranscriptionEngine.swift` (`AsyncSingleFlight`).
 
+### Speech Runtime downloads nothing, like Apple Speech
+
+This fork recommends Speech Runtime for transcription, and another app on the Mac provides the model, so there is no file for `ModelDownloadManager` to fetch. The onboarding plan and the Models page count it as nothing to download: no size, `Needs Attention` until the runtime answers, and a model set weighs only what it downloads. It is not listed under Downloaded and is never offered `Remove…`, which had deleted nothing. Tests that describe the default stack of downloads start from that stack explicitly, because the default transcription model here is Speech Runtime.
+
+Where: `LokalBot/Models/Onboarding/OnboardingDownloadPlan.swift` (`model`), `LokalBot/Models/ModelSetup/ModelsPagePresentation.swift` (`bytes(of:settings:)`), `LokalBot/Views/ModelSetup/ModelDownloadsView.swift` (`transcriptionChoices`), `LokalBot/Views/ModelSetup/ModelPickerSheet.swift` (`canRemoveTranscription`), `LokalBotTests/Models/Onboarding/OnboardingFlowTests.swift` (`downloadableSettings`), `LokalBotTests/Models/ModelSetup/ModelsPagePresentationTests.swift` (`downloadableSettings`).
+
 ### An urgent speech call is counted only once it holds the model
 
 While the call waits for a pass to give up another model, that pass must not wait for the call, so the call is counted only once its model is in hand.

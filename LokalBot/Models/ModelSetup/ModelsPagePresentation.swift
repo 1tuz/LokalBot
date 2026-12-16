@@ -126,9 +126,10 @@ struct ModelsPagePresentation: Equatable {
         let target = preset.patch.applying(to: settings)
         let plan = OnboardingDownloadPlan(settings: target, statuses: [:], includeAutocomplete: true,
                                           started: false, readyBefore: [], availableBytes: nil)
+        let downloading = plan.models.filter(\.downloads)
         guard plan.models.count == ModelRole.allCases.count,
-              !plan.models.contains(where: { $0.bytes == nil }) else { return nil }
-        return plan.models.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
+              !downloading.contains(where: { $0.bytes == nil }) else { return nil }
+        return downloading.reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
     }
 
     static func name(of role: ModelRole, settings: AppSettings) -> String {

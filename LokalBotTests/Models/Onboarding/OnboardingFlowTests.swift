@@ -201,9 +201,16 @@ final class OnboardingFlowTests: XCTestCase {
         XCTAssertNil(OnboardingStep.download.next)
     }
 
-    private func plan(_ statuses: [ModelRole: ModelRoleStatus] = [:], settings: AppSettings = AppSettings(),
+    private func downloadableSettings() -> AppSettings {
+        var settings = AppSettings()
+        settings.transcriptionModel = .qwenASR17BLokalBotV3
+        return settings
+    }
+
+    private func plan(_ statuses: [ModelRole: ModelRoleStatus] = [:], settings: AppSettings? = nil,
                       autocomplete: Bool = false, started: Bool = false, readyBefore: Set<ModelRole> = [],
                       available: Int64? = 200_000_000_000) -> OnboardingDownloadPlan {
+        let settings = settings ?? downloadableSettings()
         OnboardingDownloadPlan(settings: settings, statuses: statuses, includeAutocomplete: autocomplete,
                                started: started, readyBefore: readyBefore, availableBytes: available)
     }
@@ -337,6 +344,35 @@ final class OnboardingFlowTests: XCTestCase {
         let ready = plan([.transcribe: .ready, .think: .ready], settings: settings)
         XCTAssertTrue(ready.allReady)
         XCTAssertEqual(ready.models.first { $0.role == .transcribe }?.state, .ready)
+    }
+
+    func testSpeechRuntimeHasNothingToDownloadInPlan() {
+        let settings = AppSettings()
+        let waiting = plan([.transcribe: .unavailable], settings: settings)
+        let transcribe = waiting.models.first { $0.role == .transcribe }
+        XCTAssertEqual(transcribe?.name, "Speech Runtime — Parakeet Ultra")
+        XCTAssertEqual(transcribe?.downloads, false)
+        XCTAssertNil(transcribe?.bytes)
+        XCTAssertEqual(transcribe?.state, .needsSetup)
+        XCTAssertEqual(waiting.remainingBytes, bytes(.think, in: waiting))
+
+        let ready = plan([.transcribe: .ready, .think: .ready], settings: settings)
+        XCTAssertTrue(ready.allReady)
+        XCTAssertEqual(ready.models.first { $0.role == .transcribe }?.state, .ready)
+    }
+
+    func testTheDefaultPlanCountsOnlyWhatLokalBotDownloads() {
+        let before = plan(settings: AppSettings())
+        XCTAssertEqual(before.models.map(\.name),
+                       ["Speech Runtime — Parakeet Ultra", "Qwen3.5 4B (LokalBot v4)", "Gemma 4 E2B (LokalBot v4)"])
+        XCTAssertEqual(before.selected, [.transcribe, .think])
+        XCTAssertEqual(before.remainingBytes, bytes(.think, in: before))
+        XCTAssertEqual(before.phase, .before)
+        XCTAssertTrue(before.fitsOnDisk)
+
+        let withAutocomplete = plan(settings: AppSettings(), autocomplete: true)
+        XCTAssertEqual(withAutocomplete.remainingBytes,
+                       before.remainingBytes.map { $0 + bytes(.autocomplete, in: before) })
     }
 
     func testSmallMemoryMacDefaultsToLightweightPresetAndFreshInstall() {

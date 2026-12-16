@@ -196,7 +196,9 @@ struct ModelPickerSheet: View {
     }
 
     private func canRemoveTranscription(_ choice: TranscriptionModelChoice) -> Bool {
-        guard !choice.isRemote, !choice.isBuiltInSystem, choice != .funASRNano else { return false }
+        guard !choice.isRemote, !choice.isBuiltInSystem, choice != .funASRNano, choice != .speechRuntime else {
+            return false
+        }
         let downloaded = TranscriptionModelStore.isDownloaded(
             choice,
             graniteConfiguration: app.settings.graniteSpeechModel,
