@@ -167,6 +167,14 @@ The prefilter lets `hits` skip text that cannot match, and fold the rest faster,
 
 Where: `LinuxWindows/crates/lokalbot-cli/src/search/prefilter.rs`.
 
+### Occurrences are searched in bytes when the needle and the text are ASCII
+
+The Mac `hits` asked Foundation for every occurrence, about 1.5 µs a call on an M4, once per search word and once for the exact phrase in every segment of every transcript the prefilter lets through. That was 34% of `lokalbot-cli search "we should"` on a 600-meeting library, 1749 ms end to end. With empty options, a non-empty ASCII needle and an ASCII text without a carriage return, `occurrence` finds the next match with `memmem` over the UTF-8 bytes in about 0.07 µs and returns the range Foundation returns: ASCII has no canonical decompositions or combining classes, so the first byte match is the first match under canonical equivalence, and without a carriage return every byte boundary is a Character boundary. `hits` checks the query once and each of its texts once, so a query without an ASCII word and a text that is not ASCII take the path they took before. Everything else, `snippet`'s case- and diacritic-insensitive lookup included, still goes to Foundation.
+
+`hits` also sorted, for that query, about 400,000 candidates that each carry five strings and an array, and the sort spent 22% of what was left moving them. It now sorts tuples of the compared fields and an index with the same comparisons, and because meeting, kind and position together identify one candidate, the order is total and every hit is the same. The query takes 948 ms end to end and 929 ms per request through `lokalbot-cli mcp`.
+
+Where: `LokalBot/CLISupport/LibrarySearch.swift` (`occurrence`, `wordRange`, `hits`), `LokalBotTests/CLISupport/LibrarySearchTests.swift` (`testWordRangeReturnsTheRangeFoundationReturns`).
+
 ### The Meetings filter fetches every matching meeting
 
 The Meetings list filter shows every meeting with a row matching the query. Ranked search fetched 2,000 rows and kept the first 40 meetings, so a common word hid older ones.

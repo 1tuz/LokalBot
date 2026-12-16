@@ -140,4 +140,32 @@ final class LibrarySearchTests: XCTestCase {
         ], under: root)
         XCTAssertTrue(try LibrarySearch.hits(query: "BUDGET").contains { $0.snippet == "İzmir budget" })
     }
+
+    func testWordRangeReturnsTheRangeFoundationReturns() {
+        func foundation(_ needle: String, in text: String) -> Range<String.Index>? {
+            let wholeWord = needle.count <= 3 && needle.unicodeScalars.allSatisfy(\.isASCII)
+            var start = text.startIndex
+            while start < text.endIndex,
+                  let range = text.range(of: needle, options: [], range: start..<text.endIndex) {
+                guard wholeWord else { return range }
+                let before = range.lowerBound > text.startIndex ? text[text.index(before: range.lowerBound)] : nil
+                let after = range.upperBound < text.endIndex ? text[range.upperBound] : nil
+                let isWord = { (character: Character?) in character?.isLetter == true || character?.isNumber == true }
+                if !isWord(before), !isWord(after) { return range }
+                start = text.index(after: range.lowerBound)
+            }
+            return nil
+        }
+        let texts = [
+            "we should review", "Weekly review", "reviewer", "we we", "x", "a\nb\tc", "ab\r\nab",
+            "Cafe\u{301} Budget", " stra\u{DF}e", "o\u{FB03}ce", "\u{65E5}\u{672C}\u{8A9E} we", "", "ab",
+        ]
+        let needles = ["", "we", "rev", "e", "eview", "b", "\n", "we should", "\u{DF}", "\u{FB00}", "\u{65E5}", "abc", "x"]
+        for text in texts {
+            for needle in needles {
+                XCTAssertEqual(LibrarySearch.wordRange(of: needle, in: text), foundation(needle, in: text),
+                               "\(needle.debugDescription) in \(text.debugDescription)")
+            }
+        }
+    }
 }
