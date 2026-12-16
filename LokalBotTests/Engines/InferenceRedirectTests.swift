@@ -78,7 +78,7 @@ final class InferenceRedirectTests: XCTestCase {
     }
 }
 
-private final class RedirectHTTPFixture: @unchecked Sendable {
+final class RedirectHTTPFixture: @unchecked Sendable {
     enum Reply {
         case ok
         case redirect(Int, String)

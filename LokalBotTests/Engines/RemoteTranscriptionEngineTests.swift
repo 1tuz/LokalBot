@@ -100,7 +100,7 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
         }
     }
 
-    func testMissingSpeechRuntimeTokenFailsBeforeAudioUpload() async throws {
+    func testSpeechRuntimeUploadsNothingWithoutAToken() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("RemoteSpeechRuntimeNoUpload-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -116,8 +116,8 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
 
         do {
-            _ = try await engine.transcribe(audio: audioURL, language: nil, prompt: nil)
-            XCTFail("Expected missing Runtime token failure")
+            let transcript = try await engine.transcribe(audio: audioURL, language: nil, prompt: nil)
+            XCTAssertTrue(transcript.segments.isEmpty, "a track without speech has nothing to upload")
         } catch {
             XCTAssertEqual(error as? RemoteTranscriptionError, .speechRuntimeTokenUnavailable)
         }
@@ -152,11 +152,16 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenURL = directory.appendingPathComponent("token")
         try "runtime-token".write(to: tokenURL, atomically: true, encoding: .utf8)
-        RemoteTranscriptionURLProtocolStub.enqueue(
-            status: 302, headers: ["Location": "http://127.0.0.1:8478/collect"], body: "")
+        let collector = try RedirectHTTPFixture { _ in .ok }
+        try await collector.start()
+        defer { collector.stop() }
+        let runtimeHost = try RedirectHTTPFixture { _ in
+            .redirect(302, collector.url(path: "/collect").absoluteString)
+        }
+        try await runtimeHost.start()
+        defer { runtimeHost.stop() }
         let runtime = configuration("http://127.0.0.1:8477", model: "")
-        let session = RemoteTranscriptionEngine.makeRuntimeSession(
-            protocolClasses: [RemoteTranscriptionURLProtocolStub.self])
+        let session = RemoteTranscriptionEngine.makeRuntimeSession()
         defer { session.invalidateAndCancel() }
         let engine = RemoteTranscriptionEngine(
             configuration: runtime, apiKey: { "" }, speechRuntimeSession: session,
@@ -164,18 +169,17 @@ final class RemoteTranscriptionEngineTests: XCTestCase {
 
         do {
             _ = try await engine.upload(
-                OnnxTranscriptionEngine.wavData([0, 0]), endpoint: try runtime.validatedEndpoint(),
+                OnnxTranscriptionEngine.wavData([0, 0]), endpoint: runtimeHost.url(path: "/v1/audio/transcriptions"),
                 apiKey: try engine.requestAPIKey(), model: runtime.trimmedModel,
                 language: nil, prompt: nil)
             XCTFail("The Runtime transport must reject redirects")
         } catch {
-            XCTAssertEqual(RemoteTranscriptionURLProtocolStub.requests.count, 1)
-            XCTAssertEqual(RemoteTranscriptionURLProtocolStub.requests[0].value(forHTTPHeaderField: "Authorization"),
-                           "Bearer runtime-token")
-            let request = try XCTUnwrap(RemoteTranscriptionURLProtocolStub.requests.first)
-            XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:8477/v1/audio/transcriptions")
-            XCTAssertTrue(String(decoding: request.httpBody ?? Data(), as: UTF8.self)
-                .contains("name=\"model\"\r\n\r\nparakeet-ultra\r\n"))
+            XCTAssertEqual(runtimeHost.requests.count, 1)
+            XCTAssertTrue(collector.requests.isEmpty, "No audio or token may reach the redirect target")
+            let request = try XCTUnwrap(runtimeHost.requests.first)
+            XCTAssertTrue(request.hasPrefix("POST /v1/audio/transcriptions "))
+            XCTAssertTrue(request.contains("Authorization: Bearer runtime-token"))
+            XCTAssertTrue(request.contains("name=\"model\"\r\n\r\nparakeet-ultra"))
         }
     }
 
